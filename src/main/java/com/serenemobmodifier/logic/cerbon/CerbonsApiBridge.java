@@ -65,10 +65,11 @@ public class CerbonsApiBridge {
     private static Field m10Field, m11Field, m12Field;
     private static Field m20Field, m21Field, m22Field;
 
-    // Caches to prevent compounding across ticks
-    private static final Map<Object, AABB> BASE_PART_BOXES = new WeakHashMap<>();
-    private static final Map<Object, Vec3> BASE_PART_OFFSETS = new WeakHashMap<>();
-    private static final Map<Object, Double> BASE_PART_PZ = new WeakHashMap<>();
+    // Synchronized caches shared across client/server threads in singleplayer to prevent compounding across ticks
+    private static final Map<Object, AABB> BASE_PART_BOXES = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Vec3> BASE_PART_OFFSETS = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Vec3> BASE_PART_PIVOTS = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Vec3> LAST_SCALED_PIVOTS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Class<?>, Boolean> CLASS_AWARE_CACHE = new ConcurrentHashMap<>();
 
     private static synchronized void init() {
@@ -139,9 +140,12 @@ public class CerbonsApiBridge {
             available = true;
             SereneMobModifier.LOGGER
                     .info("[SereneMobModifier] Successfully linked CerbonsAPI multipart reflection bridge.");
+        } catch (ClassNotFoundException e) {
+            available = false;
+            SereneMobModifier.LOGGER.debug("[SereneMobModifier] CerbonsAPI not installed; multipart bridge inactive.");
         } catch (Throwable t) {
             available = false;
-            SereneMobModifier.LOGGER.error("[SereneMobModifier] Failed to link CerbonsAPI multipart reflection bridge",
+            SereneMobModifier.LOGGER.warn("[SereneMobModifier] Failed to link CerbonsAPI multipart reflection bridge",
                     t);
         }
     }
@@ -226,19 +230,25 @@ public class CerbonsApiBridge {
                     if (zField != null) zField.setDouble(part, scaledOffZ);
                 }
 
-                // 3. Scale dynamic pivot offset (pz, px, py)
-                // LeviathanHitboxes.updatePosition sets unscaled pz (-1.15625d or -2.25d) on
-                // every tick.
+                // 3. Scale dynamic pivot offset (px, py, pz) using base/last-scaled tracking so non-zero
+                // px/py never compound across ticks and scale < 1.0 works identically to scale > 1.0.
+                double curPx = pxField.getDouble(part);
+                double curPy = pyField.getDouble(part);
                 double curPz = pzField.getDouble(part);
-                Double basePz = BASE_PART_PZ.get(part);
-                if (basePz == null || (curPz != 0 && Math.abs(curPz - basePz * scale) > 1e-4
-                        && Math.abs(curPz) < Math.abs(basePz * scale))) {
-                    basePz = curPz;
-                    BASE_PART_PZ.put(part, basePz);
+                Vec3 basePivot = BASE_PART_PIVOTS.get(part);
+                Vec3 lastScaled = LAST_SCALED_PIVOTS.get(part);
+                if (basePivot == null || lastScaled == null
+                        || Math.abs(curPx - lastScaled.x) > 1e-4
+                        || Math.abs(curPy - lastScaled.y) > 1e-4
+                        || Math.abs(curPz - lastScaled.z) > 1e-4) {
+                    basePivot = new Vec3(curPx, curPy, curPz);
+                    BASE_PART_PIVOTS.put(part, basePivot);
                 }
-                pzField.setDouble(part, basePz * scale);
-                pxField.setDouble(part, pxField.getDouble(part) * scale);
-                pyField.setDouble(part, pyField.getDouble(part) * scale);
+                Vec3 scaledPivot = new Vec3(basePivot.x * scale, basePivot.y * scale, basePivot.z * scale);
+                pxField.setDouble(part, scaledPivot.x);
+                pyField.setDouble(part, scaledPivot.y);
+                pzField.setDouble(part, scaledPivot.z);
+                LAST_SCALED_PIVOTS.put(part, scaledPivot);
 
                 // Mark part changed so EntityBounds recomputes its OrientedBox cache
                 changedField.setBoolean(part, true);

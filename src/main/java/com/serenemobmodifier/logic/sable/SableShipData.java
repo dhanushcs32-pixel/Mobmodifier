@@ -105,7 +105,7 @@ public class SableShipData {
      * Caching prevents scanning all blocks every single tick.
      */
     public synchronized ShipScanResult getScan(long currentGameTime) {
-        if (this.cachedScan != null && (currentGameTime - this.lastScanTime) < 40L) {
+        if (this.cachedScan != null && currentGameTime >= this.lastScanTime && (currentGameTime - this.lastScanTime) < 40L) {
             return this.cachedScan;
         }
         this.cachedScan = performScan();
@@ -135,6 +135,9 @@ public class SableShipData {
         int maxX = box[3];
         int maxY = box[4];
         int maxZ = box[5];
+        if (maxX < minX || maxY < minY || maxZ < minZ || (maxX - minX) > 192 || (maxZ - minZ) > 192) {
+            return new ShipScanResult(ladders, lowGunwales, waterlineHullLocal, deckCenterLocal);
+        }
 
         // Local Y coordinate corresponding to the dimension's sea level (not a hard-coded 63)
         double seaLevel = this.subLevelWorld.getSeaLevel();
@@ -158,6 +161,7 @@ public class SableShipData {
             for (int x = minX; x <= maxX; x++) {
                 for (int z = minZ; z <= maxZ; z++) {
                     mpos.set(x, y, z);
+                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
                     BlockState state = this.subLevelWorld.getBlockState(mpos);
                     Direction facing = climbableFacing(state);
                     if (facing != null) {
@@ -189,6 +193,7 @@ public class SableShipData {
 
             // Exterior check: the space in front of the ladder bottom must be air or water
             BlockPos frontPos = bottomPos.relative(facing);
+            if (!this.subLevelWorld.hasChunkAt(frontPos)) continue;
             BlockState frontState = this.subLevelWorld.getBlockState(frontPos);
             if (frontState.isAir() || !frontState.getFluidState().isEmpty()) {
                 Vec3 bottomWorld = transformPosition(Vec3.atCenterOf(bottomPos));
@@ -207,6 +212,7 @@ public class SableShipData {
                 // Port flank (scan from minX inward)
                 for (int x = minX; x <= maxX; x++) {
                     mpos.set(x, y, z);
+                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
                     BlockState st = this.subLevelWorld.getBlockState(mpos);
                     if (isSolidHull(st)) {
                         hullSet.add(mpos.immutable());
@@ -216,6 +222,7 @@ public class SableShipData {
                 // Starboard flank (scan from maxX inward)
                 for (int x = maxX; x >= minX; x--) {
                     mpos.set(x, y, z);
+                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
                     BlockState st = this.subLevelWorld.getBlockState(mpos);
                     if (isSolidHull(st)) {
                         hullSet.add(mpos.immutable());
@@ -229,6 +236,7 @@ public class SableShipData {
                 // Stern (scan from minZ inward)
                 for (int z = minZ; z <= maxZ; z++) {
                     mpos.set(x, y, z);
+                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
                     BlockState st = this.subLevelWorld.getBlockState(mpos);
                     if (isSolidHull(st)) {
                         hullSet.add(mpos.immutable());
@@ -238,6 +246,7 @@ public class SableShipData {
                 // Bow (scan from maxZ inward)
                 for (int z = maxZ; z >= minZ; z--) {
                     mpos.set(x, y, z);
+                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
                     BlockState st = this.subLevelWorld.getBlockState(mpos);
                     if (isSolidHull(st)) {
                         hullSet.add(mpos.immutable());

@@ -5,6 +5,7 @@ import com.serenemobmodifier.command.MobModifierCommand;
 import com.serenemobmodifier.config.MobModifierConfig;
 import com.serenemobmodifier.event.EntitySpawnHandler;
 import com.serenemobmodifier.logic.sable.SableBridge;
+import com.serenemobmodifier.util.HitboxParticleOutliner;
 import net.neoforged.bus.api.IEventBus;
 import net.neoforged.fml.ModContainer;
 import net.neoforged.fml.common.Mod;
@@ -31,6 +32,7 @@ public class SereneMobModifier {
 
     private void onServerStopped(ServerStoppedEvent event) {
         SableBridge.clearCache();
+        HitboxParticleOutliner.clear();
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {

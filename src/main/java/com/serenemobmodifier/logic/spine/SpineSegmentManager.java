@@ -29,7 +29,7 @@ import java.util.WeakHashMap;
  */
 public class SpineSegmentManager {
 
-    private static final Map<LivingEntity, SereneBodyPartEntity[]> SPINE_PARTS = new WeakHashMap<>();
+    private static final Map<LivingEntity, SereneBodyPartEntity[]> SPINE_PARTS = Collections.synchronizedMap(new WeakHashMap<>());
 
     public record SpineProfile(
             float forwardLength,

@@ -5,11 +5,14 @@ import com.serenemobmodifier.config.MobModifierConfig;
 import com.serenemobmodifier.logic.MobModifierApplier;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
-import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.player.Player;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.bus.api.SubscribeEvent;
 import net.neoforged.fml.common.EventBusSubscriber;
@@ -25,7 +28,7 @@ import java.util.List;
  * Registers network payloads with NeoForge's payload handler system and provides
  * server-side handlers for rule modification and outer-segment melee attacks.
  */
-@EventBusSubscriber(modid = SereneMobModifier.MOD_ID)
+@EventBusSubscriber(modid = SereneMobModifier.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
 public final class NetworkRegistration {
 
     private NetworkRegistration() {}
@@ -147,22 +150,28 @@ public final class NetworkRegistration {
     private static void handleMeleeAttackSegment(MeleeAttackSegmentPayload payload, IPayloadContext context) {
         context.enqueueWork(() -> {
             if (!(context.player() instanceof ServerPlayer player)) return;
+            if (player.isSpectator() || !player.isAlive()) return;
             Entity entity = player.level().getEntity(payload.targetEntityId());
-            if (!(entity instanceof LivingEntity target) || !target.isAlive() || target.isRemoved()) return;
+            if (!(entity instanceof LivingEntity target) || target == player || target instanceof Player
+                    || !target.isAlive() || target.isRemoved()) return;
+            if (!MobModifierApplier.isScaledOrMultipart(target)) return;
 
             double reach = player.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
             reach = Math.max(reach, 3.0) + 3.0; // Generous reach tolerance for large multi-part hitboxes
-            double reachSq = reach * reach;
 
             Vec3 eyePos = player.getEyePosition();
             Vec3 viewVec = player.getViewVector(1.0f);
             Vec3 reachEnd = eyePos.add(viewVec.scale(reach));
+            BlockHitResult blockHit = player.level().clip(new ClipContext(
+                    eyePos, reachEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, player));
+            if (blockHit.getType() != HitResult.Type.MISS) {
+                reachEnd = blockHit.getLocation();
+            }
 
             List<AABB> segments = MobModifierApplier.getActiveHitboxSegments(target);
             boolean inReach = false;
             for (AABB seg : segments) {
-                if (seg.inflate(0.5).clip(eyePos, reachEnd).isPresent()
-                        || seg.distanceToSqr(eyePos) <= reachSq) {
+                if (seg.inflate(0.5).clip(eyePos, reachEnd).isPresent()) {
                     inReach = true;
                     break;
                 }
@@ -171,20 +180,17 @@ public final class NetworkRegistration {
             if (!inReach) return;
 
             AABB originalBb = target.getBoundingBox();
-            float preHealth = target.getHealth();
+            Vec3 prePos = target.position();
             try {
                 // Temporarily expand bounding box so vanilla server reach validation in handleInteract/attack passes
                 target.setBoundingBox(target.getBoundingBox().inflate(reach + 2.0));
                 player.attack(target);
             } finally {
-                target.setBoundingBox(originalBb);
-            }
-
-            // Fallback direct damage if player.attack did not reduce health (e.g. cooldown or multipart resistance)
-            if (target.isAlive() && target.getHealth() >= preHealth) {
-                DamageSource source = target.damageSources().playerAttack(player);
-                double baseDamage = player.getAttributeValue(Attributes.ATTACK_DAMAGE);
-                target.hurt(source, (float) Math.max(1.0, baseDamage));
+                if (target.position().distanceToSqr(prePos) < 1e-4) {
+                    target.setBoundingBox(originalBb);
+                } else {
+                    target.refreshDimensions();
+                }
             }
         });
     }

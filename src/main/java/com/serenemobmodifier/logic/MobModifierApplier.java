@@ -44,16 +44,30 @@ import java.util.concurrent.ConcurrentHashMap;
 
 public class MobModifierApplier {
 
-    private static final Set<LivingEntity> TRACKED_SCALED_ENTITIES = Collections.newSetFromMap(new WeakHashMap<>());
+    private static final Set<LivingEntity> TRACKED_SCALED_ENTITIES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
     public static void trackScaledEntity(LivingEntity entity) {
-        if (entity != null && entity.isAlive()) {
+        if (entity == null || !entity.isAlive()) return;
+        if (isScaledOrMultipart(entity)) {
             TRACKED_SCALED_ENTITIES.add(entity);
+        } else {
+            TRACKED_SCALED_ENTITIES.remove(entity);
         }
     }
 
-    public static Set<LivingEntity> getTrackedScaledEntities() {
-        return TRACKED_SCALED_ENTITIES;
+    public static boolean isScaledOrMultipart(LivingEntity entity) {
+        if (entity == null) return false;
+        return Math.abs(entity.getScale() - 1.0F) > 0.01F
+                || CerbonsApiBridge.isCerbonsMultipart(entity)
+                || SpineSegmentManager.hasSpineSegments(entity)
+                || entity.isMultipartEntity();
+    }
+
+    public static List<LivingEntity> getTrackedScaledEntities() {
+        synchronized (TRACKED_SCALED_ENTITIES) {
+            return new ArrayList<>(TRACKED_SCALED_ENTITIES);
+        }
     }
 
     /**
@@ -197,10 +211,16 @@ public class MobModifierApplier {
                     double followRange = Double.parseDouble(tokens[5].trim());
                     boolean hostileToPlayers = Boolean.parseBoolean(tokens[6].trim());
                     boolean targetBoats = Boolean.parseBoolean(tokens[7].trim());
+                    if (!Double.isFinite(scaleMult) || !Double.isFinite(healthMult) || !Double.isFinite(damageMult)
+                            || !Double.isFinite(speedMult) || !Double.isFinite(followRange)) {
+                        reportBadRule(ruleStr, "non-finite numeric value");
+                        continue;
+                    }
 
                     double knockbackVal = 0.0;
                     if (tokens.length >= 9) {
-                        knockbackVal = Double.parseDouble(tokens[8].trim());
+                        double parsedKb = Double.parseDouble(tokens[8].trim());
+                        knockbackVal = Double.isFinite(parsedKb) ? Mth.clamp(parsedKb, 0.0, 1.0) : 0.0;
                     } else if (scaleMult > 1.0) {
                         knockbackVal = Math.min(1.0, (scaleMult - 1.0) * 0.35);
                     }
@@ -236,30 +256,44 @@ public class MobModifierApplier {
      * Removes every attribute modifier, persisted flag and AI goal this mod added to the entity.
      */
     public static void clearModifiers(LivingEntity entity) {
-        removeModifier(entity, Attributes.SCALE, SCALE_MOD_ID);
-        removeModifier(entity, Attributes.MAX_HEALTH, HEALTH_MOD_ID);
-        removeModifier(entity, Attributes.ATTACK_DAMAGE, DAMAGE_MOD_ID);
-        removeModifier(entity, Attributes.MOVEMENT_SPEED, SPEED_MOD_ID);
-        removeModifier(entity, Attributes.FOLLOW_RANGE, FOLLOW_MOD_ID);
-        removeModifier(entity, Attributes.KNOCKBACK_RESISTANCE, KNOCKBACK_MOD_ID);
+        boolean removedScale = removeModifier(entity, Attributes.SCALE, SCALE_MOD_ID);
+        boolean removedHealth = removeModifier(entity, Attributes.MAX_HEALTH, HEALTH_MOD_ID);
+        boolean removedAny = removedScale | removedHealth
+                | removeModifier(entity, Attributes.ATTACK_DAMAGE, DAMAGE_MOD_ID)
+                | removeModifier(entity, Attributes.MOVEMENT_SPEED, SPEED_MOD_ID)
+                | removeModifier(entity, Attributes.FOLLOW_RANGE, FOLLOW_MOD_ID)
+                | removeModifier(entity, Attributes.KNOCKBACK_RESISTANCE, KNOCKBACK_MOD_ID);
 
-        // Force immediate bounding box refresh and sync cleared scale to clients
-        enforceHitbox(entity);
-        syncScaleToTrackingClients(entity);
-
-        if (entity.getPersistentData().contains(NBT_HEALTH_INITIALIZED)) {
+        boolean hadFlag = entity.getPersistentData().contains(NBT_HEALTH_INITIALIZED);
+        if (hadFlag) {
             entity.getPersistentData().remove(NBT_HEALTH_INITIALIZED);
         }
+        if (removedHealth && entity.getHealth() > entity.getMaxHealth()) {
+            entity.setHealth(entity.getMaxHealth());
+        }
+        if (removedScale) {
+            // Force immediate bounding box refresh and sync cleared scale to clients
+            entity.refreshDimensions();
+            enforceHitbox(entity);
+            syncScaleToTrackingClients(entity);
+        }
         if (entity instanceof Mob mob) {
-            applyGoals(mob, false, false, 0.0);
+            boolean hasCustomGoal = removedAny || hadFlag
+                    || mob.targetSelector.getAvailableGoals().stream().anyMatch(g -> g.getGoal() instanceof SereneAttackPlayerGoal)
+                    || mob.goalSelector.getAvailableGoals().stream().anyMatch(g -> g.getGoal() instanceof SereneMeleeGoal || g.getGoal() instanceof AttackAndBoardShipGoal);
+            if (hasCustomGoal) {
+                applyGoals(mob, false, false, 0.0);
+            }
         }
     }
 
-    private static void removeModifier(LivingEntity entity, Holder<Attribute> attribute, ResourceLocation id) {
+    private static boolean removeModifier(LivingEntity entity, Holder<Attribute> attribute, ResourceLocation id) {
         AttributeInstance instance = entity.getAttribute(attribute);
         if (instance != null && instance.hasModifier(id)) {
             instance.removeModifier(id);
+            return true;
         }
+        return false;
     }
 
     private static void applyModifiers(LivingEntity entity, double scaleMult, double healthMult,
@@ -306,6 +340,8 @@ public class MobModifierApplier {
             if (isFirstInit) {
                 entity.setHealth(entity.getMaxHealth());
                 entity.getPersistentData().putBoolean(NBT_HEALTH_INITIALIZED, true);
+            } else if (entity.getHealth() > entity.getMaxHealth()) {
+                entity.setHealth(entity.getMaxHealth());
             }
         }
 
@@ -357,6 +393,7 @@ public class MobModifierApplier {
         }
 
         // Force immediate bounding box recalculation and enforce physical hitbox dimensions
+        entity.refreshDimensions();
         enforceHitbox(entity);
 
         // Sync updated scale attribute immediately to all tracking clients
@@ -398,7 +435,7 @@ public class MobModifierApplier {
         }
     }
 
-    private static final Map<Entity, PartTrackingData> PART_TRACKING = new WeakHashMap<>();
+    private static final Map<Entity, PartTrackingData> PART_TRACKING = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Class<?>, List<Field>> SUB_PART_FIELDS_CACHE = new ConcurrentHashMap<>();
 
     /**
@@ -551,22 +588,24 @@ public class MobModifierApplier {
                     }
                 }
             }
+            EntityDimensions dims1 = living.getDimensions(living.getPose());
+            if (Math.abs(living.getBoundingBox().getXsize() - dims1.width()) > 0.05
+                    || Math.abs(living.getBoundingBox().getYsize() - dims1.height()) > 0.05) {
+                living.refreshDimensions();
+            }
+            trackScaledEntity(living);
             return;
         }
 
         // Step A: Parent Bounding Box (handling fixed dimensions and elongated single-box sea creatures)
         EntityDimensions currentDims = living.getDimensions(living.getPose());
-        EntityDimensions defaultDims = living.getType().getDimensions();
 
         float baseW = currentDims.fixed() ? currentDims.width() : (currentDims.width() / scale);
         float baseH = currentDims.fixed() ? currentDims.height() : (currentDims.height() / scale);
         float baseEye = currentDims.fixed() ? currentDims.eyeHeight() : (currentDims.eyeHeight() / scale);
 
-        baseW = Math.max(baseW, defaultDims.width());
-        baseH = Math.max(baseH, defaultDims.height());
-        baseEye = Math.max(baseEye, defaultDims.eyeHeight());
-
-        float expectedW = baseW * scale;
+        float unpaddedW = baseW * scale;
+        float expectedW = unpaddedW;
         float expectedH = baseH * scale;
         float expectedEye = baseEye * scale;
 
@@ -583,7 +622,7 @@ public class MobModifierApplier {
         double currentAabbH = living.getBoundingBox().getYsize();
         float currentBbW = living.getBbWidth();
 
-        if (Math.abs(currentBbW - expectedW) > 0.02f || Math.abs(currentAabbW - expectedW) > 0.02f || Math.abs(currentAabbH - expectedH) > 0.02f) {
+        if (Math.abs(currentBbW - unpaddedW) > 0.02f || Math.abs(currentAabbW - expectedW) > 0.02f || Math.abs(currentAabbH - expectedH) > 0.02f) {
             living.refreshDimensions();
 
             EntityDimensions scaledDims = EntityDimensions.scalable(expectedW, expectedH).withEyeHeight(expectedEye);
@@ -593,7 +632,8 @@ public class MobModifierApplier {
         // Step B: Multi-Part Sub-Hitbox & Relative Dynamic Offset Scaling
         if (!subParts.isEmpty()) {
             for (Entity part : subParts) {
-                if (part == null || part == living) continue;
+                // Spine segments are already positioned and scaled in world space by SpineSegmentManager.tick().
+                if (part == null || part == living || part instanceof SereneBodyPartEntity) continue;
 
                 PartTrackingData tracking = PART_TRACKING.get(part);
                 if (tracking == null) {
@@ -690,6 +730,9 @@ public class MobModifierApplier {
                     .map(WrappedGoal::getGoal)
                     .toList()
                     .forEach(mob.targetSelector::removeGoal);
+            if (!(mob instanceof Enemy) && mob.getTarget() instanceof Player) {
+                mob.setTarget(null);
+            }
         }
 
         // Melee fallback for hostile-flagged mobs that cannot attack on their own. Vanilla hostile mobs

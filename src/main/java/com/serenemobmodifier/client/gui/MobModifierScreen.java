@@ -470,6 +470,7 @@ public class MobModifierScreen extends Screen {
 
         // Scrollbar
         int totalItems = filteredEntityIds.size();
+        listScrollOffset = Mth.clamp(listScrollOffset, 0, Math.max(0, totalItems - maxVisibleItems));
         if (totalItems > maxVisibleItems) {
             int scrollTrackX = panelX + panelW - 5;
             int scrollTrackH = listH;
@@ -950,6 +951,7 @@ public class MobModifierScreen extends Screen {
     private void updateSliderValue(int index, int mouseX) {
         if (currentEdit == null) return;
         int[] b = sliderBounds[index];
+        if (b == null || b[2] <= b[0]) return;
         double ratio = Mth.clamp((double) (mouseX - b[0]) / (b[2] - b[0]), 0.0, 1.0);
         double raw = sliderMins[index] + ratio * (sliderMaxs[index] - sliderMins[index]);
         // Snap to step
@@ -1011,6 +1013,7 @@ public class MobModifierScreen extends Screen {
         }
 
         dirtyIds.clear();
+        pendingEdits.clear();
     }
 
     // ── Utility ─────────────────────────────────────────────────────────────

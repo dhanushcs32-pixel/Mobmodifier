@@ -45,6 +45,10 @@ public class HitboxParticleOutliner {
         }
     }
 
+    public static void clear() {
+        OUTLINE_TICKS.clear();
+    }
+
     public static boolean isOutlineActive(UUID uuid) {
         return OUTLINE_TICKS.containsKey(uuid);
     }

@@ -6,6 +6,8 @@ import net.minecraft.world.level.Level;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.fml.ModList;
+import org.joml.Vector3d;
+import org.joml.Vector3dc;
 
 import java.lang.reflect.Method;
 import java.util.*;
@@ -35,8 +37,11 @@ public class SableBridge {
     private static Method mGetPlot;
 
     private static Method mTransformPos;
+    private static Method mTransformPosJoml;
     private static Method mTransformPosInv;
+    private static Method mTransformPosInvJoml;
     private static Method mTransformNormalInv;
+    private static Method mTransformNormalInvJoml;
 
     private static Method mPlotGetBox;
     private static Method mBox3iMinX, mBox3iMinY, mBox3iMinZ, mBox3iMaxX, mBox3iMaxY, mBox3iMaxZ;
@@ -48,6 +53,7 @@ public class SableBridge {
     private static Method mBodyOf;
     private static Method mBodyIsValid;
     private static Method mBodyApplyImpulse;
+    private static Method mBodyApplyLinearAngular;
 
     static {
         boolean loaded = false;
@@ -79,7 +85,11 @@ public class SableBridge {
                 Class<?> levelPlotClass = Class.forName("dev.ryanhcode.sable.sublevel.plot.LevelPlot");
                 cRigidBodyHandle = Class.forName("dev.ryanhcode.sable.api.physics.handle.RigidBodyHandle");
 
-                mGetContainer = subLevelContainerClass.getMethod("getContainer", ServerLevel.class);
+                try {
+                    mGetContainer = subLevelContainerClass.getMethod("getContainer", Level.class);
+                } catch (NoSuchMethodException e) {
+                    mGetContainer = subLevelContainerClass.getMethod("getContainer", ServerLevel.class);
+                }
                 mGetAllSubLevels = serverContainerClass.getMethod("getAllSubLevels");
                 mIsRemoved = subLevelClass.getMethod("isRemoved");
                 mGetLevel = subLevelClass.getMethod("getLevel");
@@ -88,13 +98,26 @@ public class SableBridge {
                 mLogicalPose = subLevelClass.getMethod("logicalPose");
                 mGetPlot = subLevelClass.getMethod("getPlot");
 
-                mTransformPos = pose3dcClass.getMethod("transformPosition", Vec3.class);
-                mTransformPosInv = pose3dcClass.getMethod("transformPositionInverse", Vec3.class);
+                try {
+                    mTransformPos = pose3dcClass.getMethod("transformPosition", Vec3.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mTransformPosJoml = pose3dcClass.getMethod("transformPosition", Vector3d.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mTransformPosInv = pose3dcClass.getMethod("transformPositionInverse", Vec3.class);
+                } catch (Throwable ignored) {}
+                try {
+                    mTransformPosInvJoml = pose3dcClass.getMethod("transformPositionInverse", Vector3dc.class, Vector3d.class);
+                } catch (Throwable ignored) {}
                 try {
                     mTransformNormalInv = pose3dcClass.getMethod("transformNormalInverse", Vec3.class);
                 } catch (Throwable ignored) {
                     // Optional: without it ship impulses are skipped instead of being applied in the wrong space.
                 }
+                try {
+                    mTransformNormalInvJoml = pose3dcClass.getMethod("transformNormalInverse", Vector3dc.class, Vector3d.class);
+                } catch (Throwable ignored) {}
 
                 mPlotGetBox = levelPlotClass.getMethod("getBoundingBox");
 
@@ -116,9 +139,18 @@ public class SableBridge {
                 mBox3dMaxY = box3dcClass.getMethod("maxY");
                 mBox3dMaxZ = box3dcClass.getMethod("maxZ");
 
-                mBodyOf = cRigidBodyHandle.getMethod("of", serverSubLevelClass);
-                mBodyIsValid = cRigidBodyHandle.getMethod("isValid");
-                mBodyApplyImpulse = cRigidBodyHandle.getMethod("applyImpulseAtPoint", Vec3.class, Vec3.class);
+                // Isolate optional impulse reflection so signature drift never disables ship detection/boarding.
+                try {
+                    mBodyOf = cRigidBodyHandle.getMethod("of", serverSubLevelClass);
+                    mBodyIsValid = cRigidBodyHandle.getMethod("isValid");
+                    try {
+                        mBodyApplyImpulse = cRigidBodyHandle.getMethod("applyImpulseAtPoint", Vec3.class, Vec3.class);
+                    } catch (Throwable ignored) {}
+                    try {
+                        mBodyApplyLinearAngular = cRigidBodyHandle.getMethod("applyLinearAndAngularImpulse",
+                                Vector3dc.class, Vector3dc.class, boolean.class);
+                    } catch (Throwable ignored) {}
+                } catch (Throwable ignored) {}
 
                 SereneMobModifier.LOGGER.info("[SereneMobModifier] Successfully linked Sable sub-level reflection bridge.");
             } catch (Throwable t) {
@@ -156,8 +188,8 @@ public class SableBridge {
             Object container = mGetContainer.invoke(null, level);
             if (container == null) return Collections.emptyList();
 
-            List<?> subLevels = (List<?>) mGetAllSubLevels.invoke(container);
-            if (subLevels == null || subLevels.isEmpty()) return Collections.emptyList();
+            Object rawSubLevels = mGetAllSubLevels.invoke(container);
+            if (!(rawSubLevels instanceof Iterable<?> subLevels)) return Collections.emptyList();
 
             List<SableShipData> result = new ArrayList<>();
             double radiusSq = searchRadius * searchRadius;
@@ -205,9 +237,16 @@ public class SableBridge {
     }
 
     public static Vec3 transformPosition(Object poseObj, Vec3 localPos) {
-        if (poseObj == null || mTransformPos == null) return localPos;
+        if (poseObj == null) return localPos;
         try {
-            return (Vec3) mTransformPos.invoke(poseObj, localPos);
+            if (mTransformPos != null) {
+                return (Vec3) mTransformPos.invoke(poseObj, localPos);
+            }
+            if (mTransformPosJoml != null) {
+                Vector3d out = (Vector3d) mTransformPosJoml.invoke(poseObj, new Vector3d(localPos.x, localPos.y, localPos.z));
+                return new Vec3(out.x, out.y, out.z);
+            }
+            return localPos;
         } catch (Throwable t) {
             // Falling back to the local position means plot-space coordinates leak into world-space maths.
             warnOnce("transformPosition", t);
@@ -220,9 +259,17 @@ public class SableBridge {
      * Returns {@code null} when the transform is unavailable so callers can skip the operation.
      */
     public static Vec3 transformNormalInverse(Object poseObj, Vec3 worldDir) {
-        if (poseObj == null || mTransformNormalInv == null) return null;
+        if (poseObj == null) return null;
         try {
-            return (Vec3) mTransformNormalInv.invoke(poseObj, worldDir);
+            if (mTransformNormalInv != null) {
+                return (Vec3) mTransformNormalInv.invoke(poseObj, worldDir);
+            }
+            if (mTransformNormalInvJoml != null) {
+                Vector3d out = new Vector3d();
+                mTransformNormalInvJoml.invoke(poseObj, new Vector3d(worldDir.x, worldDir.y, worldDir.z), out);
+                return new Vec3(out.x, out.y, out.z);
+            }
+            return null;
         } catch (Throwable t) {
             return null;
         }
@@ -241,9 +288,17 @@ public class SableBridge {
     }
 
     public static Vec3 transformPositionInverse(Object poseObj, Vec3 worldPos) {
-        if (poseObj == null || mTransformPosInv == null) return worldPos;
+        if (poseObj == null) return worldPos;
         try {
-            return (Vec3) mTransformPosInv.invoke(poseObj, worldPos);
+            if (mTransformPosInv != null) {
+                return (Vec3) mTransformPosInv.invoke(poseObj, worldPos);
+            }
+            if (mTransformPosInvJoml != null) {
+                Vector3d out = new Vector3d();
+                mTransformPosInvJoml.invoke(poseObj, new Vector3d(worldPos.x, worldPos.y, worldPos.z), out);
+                return new Vec3(out.x, out.y, out.z);
+            }
+            return worldPos;
         } catch (Throwable t) {
             warnOnce("transformPositionInverse", t);
             return worldPos;
@@ -301,13 +356,19 @@ public class SableBridge {
      * local frame (callers inside Sable convert with {@code transformNormalInverse}).</p>
      */
     public static void applyImpulseAtPoint(Object subLevel, Vec3 localPos, Vec3 localImpulse) {
-        if (!SABLE_LOADED || subLevel == null || mBodyOf == null || mBodyApplyImpulse == null) return;
+        if (!SABLE_LOADED || subLevel == null || mBodyOf == null || (mBodyApplyImpulse == null && mBodyApplyLinearAngular == null)) return;
         try {
             Object body = mBodyOf.invoke(null, subLevel);
             if (body != null) {
                 Boolean valid = (Boolean) mBodyIsValid.invoke(body);
                 if (Boolean.TRUE.equals(valid)) {
-                    mBodyApplyImpulse.invoke(body, localPos, localImpulse);
+                    if (mBodyApplyImpulse != null) {
+                        mBodyApplyImpulse.invoke(body, localPos, localImpulse);
+                    } else if (mBodyApplyLinearAngular != null) {
+                        mBodyApplyLinearAngular.invoke(body,
+                                new Vector3d(localImpulse.x, localImpulse.y, localImpulse.z),
+                                new Vector3d(0.0, 0.0, 0.0), true);
+                    }
                 }
             }
         } catch (Throwable t) {

@@ -1,5 +1,7 @@
 package com.serenemobmodifier.logic.ai;
 
+import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
+import com.serenemobmodifier.logic.spine.SpineSegmentManager;
 import com.serenemobmodifier.logic.sable.LadderBoardingPoint;
 import com.serenemobmodifier.logic.sable.SableBridge;
 import com.serenemobmodifier.logic.sable.SableShipData;
@@ -21,6 +23,7 @@ import net.minecraft.world.phys.Vec3;
 
 import java.util.EnumSet;
 import java.util.List;
+import java.util.Locale;
 
 /**
  * Advanced AI goal for boat-targeting mobs.
@@ -100,6 +103,7 @@ public class AttackAndBoardShipGoal extends Goal {
                 // Priority: ships with players aboard, else closest ship
                 double closestDistSq = Double.MAX_VALUE;
                 for (SableShipData ship : nearbyShips) {
+                    if (!isShipInWater(ship)) continue;
                     AABB bounds = ship.getWorldBounds();
                     boolean hasPlayers = false;
                     for (Player player : serverLevel.players()) {
@@ -186,11 +190,27 @@ public class AttackAndBoardShipGoal extends Goal {
     }
 
     public static boolean canMobClimbLadders(Mob mob) {
+        if (CerbonsApiBridge.isCerbonsMultipart(mob) || SpineSegmentManager.hasSpineSegments(mob)
+                || mob.isMultipartEntity() || mob.isNoGravity() || mob.getBbWidth() > 1.6f) {
+            return false;
+        }
         if (mob instanceof net.minecraft.world.entity.animal.Squid) return false;
         if (mob instanceof net.minecraft.world.entity.animal.WaterAnimal && !(mob instanceof net.minecraft.world.entity.animal.Dolphin) && !(mob instanceof net.minecraft.world.entity.animal.Turtle)) return false;
         if (mob instanceof net.minecraft.world.entity.animal.AbstractFish) return false;
         if (mob instanceof net.minecraft.world.entity.monster.Guardian) return false;
+        String id = mob.getType().getDescriptionId().toLowerCase(Locale.ROOT);
+        if (id.contains("leviathan") || id.contains("kraken") || id.contains("abaia")
+                || id.contains("bakunawa") || id.contains("bake_kujira")
+                || id.contains("serpent") || id.contains("whale") || id.contains("shark")) {
+            return false;
+        }
         return true;
+    }
+
+    private boolean isShipInWater(SableShipData ship) {
+        if (ship == null || ship.isRemoved()) return false;
+        AABB bounds = ship.getWorldBounds();
+        return bounds != null && bounds.minY <= this.mob.level().getSeaLevel() + 3.0;
     }
 
     private void setupShipTarget(SableShipData ship) {
@@ -270,7 +290,7 @@ public class AttackAndBoardShipGoal extends Goal {
         }
 
         if (this.targetShip != null) {
-            if (this.targetShip.isRemoved()) return false;
+            if (!isShipInWater(this.targetShip)) return false;
             double distSq = this.targetShip.getWorldBounds().distanceToSqr(this.mob.position());
             return distSq < (this.searchRadius * this.searchRadius);
         }
@@ -455,7 +475,7 @@ public class AttackAndBoardShipGoal extends Goal {
      * Priority A2: Smoothly hoist the mob up the ladder rungs onto the ship's deck.
      */
     private void tickClimbingLadder() {
-        if (this.targetLadder == null || this.targetShip == null || !canMobClimbLadders(this.mob)) {
+        if (this.targetLadder == null || !isShipInWater(this.targetShip) || !canMobClimbLadders(this.mob)) {
             this.stage = Stage.APPROACH_SHIP_HULL;
             return;
         }
@@ -465,6 +485,10 @@ public class AttackAndBoardShipGoal extends Goal {
         Vec3 bottomWorld = this.targetLadder.getBottomWorld(this.targetShip);
         Vec3 topWorld = this.targetLadder.getTopWorld(this.targetShip);
         double deckWorldY = topWorld.y + 0.5;
+        if (deckWorldY > this.mob.level().getSeaLevel() + 14.0) {
+            this.stage = Stage.APPROACH_SHIP_HULL;
+            return;
+        }
 
         // 1. Face the ladder rungs
         double dx = bottomWorld.x - this.mob.getX();
@@ -491,7 +515,11 @@ public class AttackAndBoardShipGoal extends Goal {
         }
 
         // 3. Check if mob reached deck level (topOfLadderWorldY + 0.5)
-        if (this.mob.getY() >= (deckWorldY - 0.25) || this.climbTicks > 120) {
+        if (this.climbTicks > 120 && this.mob.getY() < (deckWorldY - 0.25)) {
+            this.stage = Stage.APPROACH_SHIP_HULL;
+            return;
+        }
+        if (this.mob.getY() >= (deckWorldY - 0.25)) {
             Vec3 stepWorld = this.targetLadder.getDeckStepWorld(this.targetShip);
             double fwdX = stepWorld.x - this.mob.getX();
             double fwdZ = stepWorld.z - this.mob.getZ();
@@ -610,13 +638,18 @@ public class AttackAndBoardShipGoal extends Goal {
 
         // Apply physical knock and rocking impulse to the assembled ship contraption
         // Sable expects a plot-local position and a local-frame impulse, not world-space values.
-        if (this.targetHullLocal != null) {
-            Vec3 dir = hitPos.subtract(this.mob.position()).normalize();
-            double impulseMag = Math.max(damage * 350.0, 1200.0);
-            Vec3 worldImpulse = new Vec3(dir.x * impulseMag, 300.0, dir.z * impulseMag);
-            Vec3 localImpulse = this.targetShip.transformNormalInverse(worldImpulse);
-            if (localImpulse != null) {
-                SableBridge.applyImpulseAtPoint(this.targetShip.subLevel(), Vec3.atCenterOf(this.targetHullLocal), localImpulse);
+        if (this.targetHullLocal != null && isShipInWater(this.targetShip)) {
+            double hx = hitPos.x - this.mob.getX();
+            double hz = hitPos.z - this.mob.getZ();
+            double hLen = Math.sqrt(hx * hx + hz * hz);
+            if (hLen > 1.0e-4) {
+                // Strictly horizontal, capped ram impulse so sea monsters rock/shove hulls instead of launching them into orbit.
+                double impulseMag = Mth.clamp(damage * 80.0, 400.0, 2800.0);
+                Vec3 worldImpulse = new Vec3((hx / hLen) * impulseMag, 0.0, (hz / hLen) * impulseMag);
+                Vec3 localImpulse = this.targetShip.transformNormalInverse(worldImpulse);
+                if (localImpulse != null) {
+                    SableBridge.applyImpulseAtPoint(this.targetShip.subLevel(), Vec3.atCenterOf(this.targetHullLocal), localImpulse);
+                }
             }
         }
 

@@ -1,12 +1,15 @@
 package com.serenemobmodifier.event;
 
 import com.serenemobmodifier.SereneMobModifier;
+import com.serenemobmodifier.logic.BossSpawnCapSavedData;
 import com.serenemobmodifier.logic.MobModifierApplier;
 import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
 import com.serenemobmodifier.logic.spine.SereneBodyPartEntity;
 import com.serenemobmodifier.logic.spine.SpineSegmentManager;
 import com.serenemobmodifier.network.NetworkRegistration;
 import com.serenemobmodifier.util.HitboxParticleOutliner;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
@@ -14,10 +17,16 @@ import net.minecraft.world.damagesource.DamageSource;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.entity.ai.attributes.Attributes;
 import net.minecraft.world.entity.projectile.AbstractArrow;
+import net.minecraft.world.entity.projectile.AbstractHurtingProjectile;
 import net.minecraft.world.entity.projectile.Projectile;
+import net.minecraft.world.entity.projectile.ThrownTrident;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
 import net.minecraft.world.phys.EntityHitResult;
 import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
@@ -26,6 +35,9 @@ import net.neoforged.neoforge.entity.PartEntity;
 import net.neoforged.neoforge.event.entity.EntityAttributeModificationEvent;
 import net.neoforged.neoforge.event.entity.EntityEvent;
 import net.neoforged.neoforge.event.entity.EntityJoinLevelEvent;
+import net.neoforged.neoforge.event.entity.living.FinalizeSpawnEvent;
+import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
+import net.neoforged.neoforge.event.entity.living.MobSpawnEvent;
 import net.neoforged.neoforge.event.entity.player.AttackEntityEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
@@ -92,11 +104,9 @@ public class EntitySpawnHandler {
             }
             float scale = living.getScale();
             if (Math.abs(scale - 1.0F) > 0.0001F) {
-                EntityDimensions defaultDims = living.getType().getDimensions();
-                float expectedWidth = defaultDims.width() * scale;
-                // If the newSize width is not scaled to expectedWidth (e.g. custom mob overriding default dimensions), scale it forcefully
-                if (Math.abs(event.getNewSize().width() - expectedWidth) > 0.01F) {
-                    EntityDimensions currentNew = event.getNewSize();
+                // Vanilla already scales non-fixed dimensions by getScale(); only fixed dimensions skip scaling.
+                EntityDimensions currentNew = event.getNewSize();
+                if (currentNew.fixed()) {
                     event.setNewSize(EntityDimensions.scalable(currentNew.width() * scale, currentNew.height() * scale)
                             .withEyeHeight(currentNew.eyeHeight() * scale));
                 }
@@ -105,10 +115,8 @@ public class EntitySpawnHandler {
             if (part.getParent() instanceof LivingEntity livingParent) {
                 float parentScale = livingParent.getScale();
                 if (Math.abs(parentScale - 1.0F) > 0.0001F) {
-                    EntityDimensions defaultDims = part.getType().getDimensions();
-                    float expectedWidth = defaultDims.width() * parentScale;
-                    if (Math.abs(event.getNewSize().width() - expectedWidth) > 0.01F) {
-                        EntityDimensions currentNew = event.getNewSize();
+                    EntityDimensions currentNew = event.getNewSize();
+                    if (currentNew.fixed()) {
                         event.setNewSize(EntityDimensions.scalable(currentNew.width() * parentScale, currentNew.height() * parentScale)
                                 .withEyeHeight(currentNew.eyeHeight() * parentScale));
                     }
@@ -130,6 +138,17 @@ public class EntitySpawnHandler {
             SpineSegmentManager.tick(living);
             MobModifierApplier.enforceHitbox(living);
             HitboxParticleOutliner.tickEntity(living);
+
+            // Prevent giant aquatic bosses (Leviathan/Kraken/serpents) from flying indefinitely in open air
+            if (!living.level().isClientSide() && !living.isInWater()
+                    && (CerbonsApiBridge.isCerbonsMultipart(living) || SpineSegmentManager.hasSpineSegments(living))) {
+                double maxBreachY = living.level().getSeaLevel() + 3.5;
+                if (living.getY() > maxBreachY) {
+                    Vec3 dm = living.getDeltaMovement();
+                    double newVy = Math.max(-0.9, Math.min(dm.y, 0.0) - 0.08);
+                    living.setDeltaMovement(dm.x * 0.92, newVy, dm.z * 0.92);
+                }
+            }
         } else if (event.getEntity() instanceof Projectile projectile && !projectile.level().isClientSide()) {
             handleProjectileSweep(projectile, false);
         }
@@ -137,6 +156,7 @@ public class EntitySpawnHandler {
 
     private static void handleProjectileSweep(Projectile projectile, boolean isPre) {
         if (!projectile.isAlive()) return;
+        if (projectile instanceof AbstractArrow arrow && arrow.isNoPhysics()) return; // Returning Loyalty tridents
         Vec3 mov = projectile.getDeltaMovement();
         if (mov.lengthSqr() < 0.001) return;
 
@@ -148,6 +168,13 @@ public class EntitySpawnHandler {
         } else {
             startVec = new Vec3(projectile.xo, projectile.yo, projectile.zo);
             endVec = projectile.position();
+        }
+
+        // Clip against solid blocks first so projectiles cannot hit scaled/multipart mobs through walls.
+        BlockHitResult blockHit = projectile.level().clip(new ClipContext(
+                startVec, endVec, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, projectile));
+        if (blockHit.getType() != HitResult.Type.MISS) {
+            endVec = blockHit.getLocation();
         }
 
         // Gather candidate targets
@@ -165,10 +192,10 @@ public class EntitySpawnHandler {
             }
         }
 
-        // 2. Spatial query fallback with generous 32-block radius
+        // 2. Spatial query fallback restricted to scaled/multipart entities (never intercept normal vanilla mobs)
         AABB broadBox = projectile.getBoundingBox().expandTowards(mov).inflate(32.0);
         for (LivingEntity nearby : projectile.level().getEntitiesOfClass(LivingEntity.class, broadBox,
-                e -> e.isAlive() && !e.isRemoved() && e != projectile.getOwner())) {
+                e -> e.isAlive() && !e.isRemoved() && e != projectile.getOwner() && MobModifierApplier.isScaledOrMultipart(e))) {
             if (!candidates.contains(nearby)) {
                 candidates.add(nearby);
             }
@@ -213,6 +240,7 @@ public class EntitySpawnHandler {
 
         // Apply hit
         AABB originalBb = closestTarget.getBoundingBox();
+        Vec3 prePos = closestTarget.position();
         float preHealth = closestTarget.getHealth();
 
         try {
@@ -224,12 +252,17 @@ public class EntitySpawnHandler {
         } catch (Throwable t) {
             SereneMobModifier.LOGGER.debug("[SereneMobModifier] Error invoking projectile onHit: {}", t.getMessage());
         } finally {
-            closestTarget.setBoundingBox(originalBb);
+            if (closestTarget.position().distanceToSqr(prePos) < 1e-4) {
+                closestTarget.setBoundingBox(originalBb);
+            } else {
+                closestTarget.refreshDimensions();
+            }
         }
 
-        // Fallback: If onHit did not reduce health and projectile is still alive, deal damage directly!
+        // Fallback only for damaging arrows/fireballs that were not already consumed or blocked by invulnerability.
         boolean damageDealt = closestTarget.getHealth() < preHealth;
-        if (!damageDealt && projectile.isAlive()) {
+        boolean isDamagingProjectile = projectile instanceof AbstractArrow || projectile instanceof AbstractHurtingProjectile;
+        if (!damageDealt && isDamagingProjectile && projectile.isAlive() && closestTarget.invulnerableTime <= 10) {
             DamageSource source = projectile.damageSources().arrow(
                     (projectile instanceof AbstractArrow arrow) ? arrow : null,
                     projectile.getOwner()
@@ -237,18 +270,18 @@ public class EntitySpawnHandler {
             float damage = (projectile instanceof AbstractArrow arrow)
                     ? (float) Math.max(6.0, arrow.getBaseDamage() * mov.length() * 1.5)
                     : 6.0f;
-            closestTarget.hurt(source, damage);
+            if (!closestTarget.isInvulnerableTo(source) && closestTarget.hurt(source, damage)) {
+                projectile.level().playSound(null, closestHitVec.x, closestHitVec.y, closestHitVec.z,
+                        SoundEvents.ARROW_HIT, SoundSource.PLAYERS, 1.0f,
+                        1.2f / (projectile.level().random.nextFloat() * 0.2f + 0.9f));
 
-            projectile.level().playSound(null, closestHitVec.x, closestHitVec.y, closestHitVec.z,
-                    SoundEvents.ARROW_HIT, SoundSource.PLAYERS, 1.0f,
-                    1.2f / (projectile.level().random.nextFloat() * 0.2f + 0.9f));
-
-            if (projectile instanceof AbstractArrow arrow) {
-                if (arrow.getPierceLevel() <= 0) {
-                    arrow.discard();
+                if (projectile instanceof AbstractArrow arrow) {
+                    if (!(arrow instanceof ThrownTrident) && arrow.getPierceLevel() <= 0) {
+                        arrow.discard();
+                    }
+                } else {
+                    projectile.discard();
                 }
-            } else {
-                projectile.discard();
             }
         }
     }
@@ -258,11 +291,6 @@ public class EntitySpawnHandler {
         if (event.getTarget() instanceof LivingEntity target && !target.level().isClientSide()) {
             if (CerbonsApiBridge.isCerbonsMultipart(target) || SpineSegmentManager.hasSpineSegments(target)) {
                 MobModifierApplier.trackScaledEntity(target);
-                // Temporarily expand bounding box to encompass reach so server interaction checks pass
-                AABB bb = target.getBoundingBox();
-                if (bb != null) {
-                    target.setBoundingBox(bb.inflate(3.0));
-                }
             }
         }
     }
@@ -271,6 +299,56 @@ public class EntitySpawnHandler {
     public static void onPlayerLoggedIn(PlayerEvent.PlayerLoggedInEvent event) {
         if (event.getEntity() instanceof ServerPlayer serverPlayer) {
             NetworkRegistration.syncRulesTo(serverPlayer);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onSpawnPlacementCheck(MobSpawnEvent.SpawnPlacementCheck event) {
+        MobSpawnType type = event.getSpawnType();
+        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
+        ServerLevel serverLevel = event.getLevel().getLevel();
+        String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntityType()).toString();
+        if (BossSpawnCapSavedData.isBlocked(serverLevel, entityId, event.getPos().getX(), event.getPos().getZ())) {
+            event.setResult(MobSpawnEvent.SpawnPlacementCheck.Result.FAIL);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onPositionCheck(MobSpawnEvent.PositionCheck event) {
+        MobSpawnType type = event.getSpawnType();
+        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
+        ServerLevel serverLevel = event.getLevel().getLevel();
+        String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntity().getType()).toString();
+        if (BossSpawnCapSavedData.isBlocked(serverLevel, entityId, event.getX(), event.getZ())) {
+            event.setResult(MobSpawnEvent.PositionCheck.Result.FAIL);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onFinalizeSpawn(FinalizeSpawnEvent event) {
+        MobSpawnType type = event.getSpawnType();
+        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
+        Mob mob = event.getEntity();
+        ServerLevel serverLevel = event.getLevel().getLevel();
+        String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(mob.getType()).toString();
+        if (BossSpawnCapSavedData.getMatchingRules(entityId).isEmpty()) return;
+
+        if (BossSpawnCapSavedData.tryClaim(serverLevel, entityId, mob.getUUID(), event.getX(), event.getZ())) {
+            mob.setPersistenceRequired();
+        } else {
+            try {
+                event.setSpawnCancelled(true);
+            } catch (UnsupportedOperationException e) {
+                mob.discard();
+            }
+        }
+    }
+
+    @SubscribeEvent
+    public static void onLivingDeath(LivingDeathEvent event) {
+        if (event.getEntity().level() instanceof ServerLevel serverLevel) {
+            String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntity().getType()).toString();
+            BossSpawnCapSavedData.release(serverLevel, entityId, event.getEntity().getUUID());
         }
     }
 
@@ -285,6 +363,11 @@ public class EntitySpawnHandler {
         }
 
         if (!(event.getEntity() instanceof LivingEntity living)) return;
+
+        if (event.loadedFromDisk() && living instanceof Mob && event.getLevel() instanceof ServerLevel serverLevel) {
+            String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(living.getType()).toString();
+            BossSpawnCapSavedData.recordExisting(serverLevel, entityId, living.getUUID(), living.getX(), living.getZ());
+        }
 
         MobModifierApplier.trackScaledEntity(living);
 

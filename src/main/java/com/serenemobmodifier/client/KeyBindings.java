@@ -43,7 +43,7 @@ public final class KeyBindings {
 
     // ── Mod event bus: registration ──────────────────────────────────────────
 
-    @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, value = Dist.CLIENT)
+    @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.MOD)
     public static final class ModEvents {
         @SubscribeEvent
         public static void onRegisterKeyMappings(RegisterKeyMappingsEvent event) {
@@ -54,7 +54,7 @@ public final class KeyBindings {
 
     // ── Game event bus: tick & interaction listener ──────────────────────────
 
-    @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, value = Dist.CLIENT)
+    @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.GAME)
     public static final class GameEvents {
         /** Forget the previous server's rules so they are never shown while connected to a different one. */
         @SubscribeEvent
@@ -80,7 +80,8 @@ public final class KeyBindings {
         @SubscribeEvent
         public static void onLeftClickEmpty(PlayerInteractEvent.LeftClickEmpty event) {
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || mc.level == null) return;
+            if (mc.player == null || mc.level == null || mc.player.isSpectator()) return;
+            if (mc.getConnection() == null || !mc.getConnection().hasChannel(MeleeAttackSegmentPayload.TYPE)) return;
 
             double reach = mc.player.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
             reach = Math.max(reach, 3.0) + 1.5;

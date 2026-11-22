@@ -67,6 +67,9 @@ public class SereneBodyPartEntity extends PartEntity<LivingEntity> {
     }
 
     public void updateDimensions(float width, float height) {
+        if (Math.abs(this.dimensions.width() - width) < 0.005f && Math.abs(this.dimensions.height() - height) < 0.005f) {
+            return;
+        }
         this.dimensions = EntityDimensions.scalable(width, height);
         this.refreshDimensions();
     }

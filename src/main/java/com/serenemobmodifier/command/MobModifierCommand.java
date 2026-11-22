@@ -7,6 +7,7 @@ import com.serenemobmodifier.logic.ai.AttackAndBoardShipGoal;
 import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
 import com.serenemobmodifier.logic.spine.SereneBodyPartEntity;
 import com.serenemobmodifier.logic.spine.SpineSegmentManager;
+import com.serenemobmodifier.network.NetworkRegistration;
 import com.serenemobmodifier.util.HitboxParticleOutliner;
 import net.minecraft.commands.CommandSourceStack;
 import net.minecraft.commands.Commands;
@@ -230,12 +231,13 @@ public class MobModifierCommand {
             for (ServerLevel level : source.getServer().getAllLevels()) {
                 for (Entity entity : level.getAllEntities()) {
                     if (entity instanceof LivingEntity living && living.isAlive()) {
-                        if (MobModifierApplier.applyMatchingRules(living)) {
+                        if (MobModifierApplier.refreshEntity(living)) {
                             count++;
                         }
                     }
                 }
             }
+            NetworkRegistration.syncRulesToAll();
         }
         int finalCount = count;
         source.sendSuccess(() -> Component.literal("§a[SereneMobModifier] Reloaded rules and refreshed " + finalCount + " active entities."), true);
@@ -359,8 +361,8 @@ public class MobModifierCommand {
         while (curr != null && curr != LivingEntity.class && curr != Mob.class && curr != Object.class) {
             for (Field field : curr.getDeclaredFields()) {
                 if (Modifier.isStatic(field.getModifiers())) continue;
-                field.setAccessible(true);
                 try {
+                    field.setAccessible(true);
                     Object val = field.get(target);
                     String valStr = val == null ? "null" : val.getClass().getSimpleName();
                     list.add(field.getName() + " (" + field.getType().getSimpleName() + ") = " + valStr);

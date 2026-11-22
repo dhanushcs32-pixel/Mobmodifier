@@ -20,6 +20,7 @@ import java.util.List;
 public class MobModifierConfig {
     public static final ModConfigSpec SPEC;
     public static final ModConfigSpec.ConfigValue<List<? extends String>> MODIFIER_RULES;
+    public static final ModConfigSpec.ConfigValue<List<? extends String>> SPAWN_CAPS;
     public static final ModConfigSpec.BooleanValue GLOBAL_ENABLE;
     public static final ModConfigSpec.BooleanValue LOG_MODIFICATIONS;
 
@@ -47,6 +48,20 @@ public class MobModifierConfig {
                                 "minecraft:drowned|1.4|2.0|1.5|1.2|32.0|true|true",
                                 "minecraft:guardian|1.8|3.0|2.0|1.1|40.0|true|true",
                                 "mythsofthesea:*|2.0|4.0|2.5|1.3|64.0|true|true"
+                        ),
+                        obj -> obj instanceof String str && str.contains("|")
+                );
+
+        SPAWN_CAPS = builder
+                .comment("Regional natural spawn caps formatted as:",
+                        "entity_pattern|max_count|radius_from_origin[|min_distance_from_origin]",
+                        "Limits natural & chunk-generation spawns within radius_from_origin of (0, 0).",
+                        "Wildcards like 'mythsofthesea:*leviathan*' are supported. Spawn eggs and /summon are unaffected.")
+                .defineListAllowEmpty(
+                        "spawnCaps",
+                        List.of(
+                                "mythsofthesea:*leviathan*|2|100000|500",
+                                "mythsofthesea:*kraken*|2|100000|500"
                         ),
                         obj -> obj instanceof String str && str.contains("|")
                 );
