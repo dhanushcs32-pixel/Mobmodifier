@@ -12,7 +12,10 @@ import net.minecraft.client.KeyMapping;
 import net.minecraft.client.Minecraft;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.level.ClipContext;
 import net.minecraft.world.phys.AABB;
+import net.minecraft.world.phys.BlockHitResult;
+import net.minecraft.world.phys.HitResult;
 import net.minecraft.world.phys.Vec3;
 import net.neoforged.api.distmarker.Dist;
 import net.neoforged.bus.api.SubscribeEvent;
@@ -24,11 +27,15 @@ import net.neoforged.neoforge.event.entity.player.PlayerInteractEvent;
 import net.neoforged.neoforge.network.PacketDistributor;
 import org.lwjgl.glfw.GLFW;
 
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 /**
- * Registers the key binding that opens the Mob Modifier configuration GUI and listens
- * for client-side empty-click melee swings against outer multi-part / spine segments.
+ * Registers the key binding that opens the Mob Modifier configuration GUI and
+ * listens
+ * for client-side empty-click melee swings against outer multi-part / spine
+ * segments.
  */
 public final class KeyBindings {
 
@@ -36,10 +43,10 @@ public final class KeyBindings {
             "key.serenemobmodifier.open_menu",
             InputConstants.Type.KEYSYM,
             GLFW.GLFW_KEY_M,
-            "key.categories.serenemobmodifier"
-    );
+            "key.categories.serenemobmodifier");
 
-    private KeyBindings() {}
+    private KeyBindings() {
+    }
 
     // ── Mod event bus: registration ──────────────────────────────────────────
 
@@ -56,7 +63,10 @@ public final class KeyBindings {
 
     @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, value = Dist.CLIENT, bus = EventBusSubscriber.Bus.GAME)
     public static final class GameEvents {
-        /** Forget the previous server's rules so they are never shown while connected to a different one. */
+        /**
+         * Forget the previous server's rules so they are never shown while connected to
+         * a different one.
+         */
         @SubscribeEvent
         public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
             ClientRuleCache.clear();
@@ -73,30 +83,83 @@ public final class KeyBindings {
         }
 
         /**
-         * Intercepts left-clicks in empty air when aiming at outer segments of large sea monsters
-         * (where vanilla client picking or CerbonsAPI attackHook missed the entity) and transmits
+         * Intercepts left-clicks in empty air when aiming at outer segments of large
+         * sea monsters
+         * (where vanilla client picking or CerbonsAPI attackHook missed the entity) and
+         * transmits
          * an attack packet to the server.
          */
         @SubscribeEvent
         public static void onLeftClickEmpty(PlayerInteractEvent.LeftClickEmpty event) {
             Minecraft mc = Minecraft.getInstance();
-            if (mc.player == null || mc.level == null || mc.player.isSpectator()) return;
-            if (mc.getConnection() == null || !mc.getConnection().hasChannel(MeleeAttackSegmentPayload.TYPE)) return;
+            if (mc.player == null || mc.level == null || mc.player.isSpectator())
+                return;
+            if (mc.getConnection() == null || !mc.getConnection().hasChannel(MeleeAttackSegmentPayload.TYPE))
+                return;
 
+            LivingEntity bestTarget = findAimedMultipartTarget(mc, Double.MAX_VALUE);
+            if (bestTarget != null) {
+                PacketDistributor.sendToServer(new MeleeAttackSegmentPayload(bestTarget.getId()));
+            }
+        }
+
+        /**
+         * Also catch swings aimed at an outer segment sitting in front of a ship deck
+         * or seabed block.
+         */
+        @SubscribeEvent
+        public static void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {
+            if (event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START)
+                return;
+            Minecraft mc = Minecraft.getInstance();
+            if (mc.player == null || mc.level == null || mc.player.isSpectator())
+                return;
+            if (mc.getConnection() == null || !mc.getConnection().hasChannel(MeleeAttackSegmentPayload.TYPE))
+                return;
+
+            Vec3 eyePos = mc.player.getEyePosition(1.0f);
+            double blockDistSq = mc.hitResult != null
+                    ? eyePos.distanceToSqr(mc.hitResult.getLocation())
+                    : eyePos.distanceToSqr(Vec3.atCenterOf(event.getPos()));
+            LivingEntity bestTarget = findAimedMultipartTarget(mc, blockDistSq);
+            if (bestTarget != null) {
+                PacketDistributor.sendToServer(new MeleeAttackSegmentPayload(bestTarget.getId()));
+                event.setCanceled(true);
+            }
+        }
+
+        private static LivingEntity findAimedMultipartTarget(Minecraft mc, double maxDistSq) {
             double reach = mc.player.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
             reach = Math.max(reach, 3.0) + 1.5;
             Vec3 eyePos = mc.player.getEyePosition(1.0f);
             Vec3 viewVec = mc.player.getViewVector(1.0f);
             Vec3 reachEnd = eyePos.add(viewVec.scale(reach));
+            BlockHitResult blockClip = mc.level.clip(new ClipContext(
+                    eyePos, reachEnd, ClipContext.Block.COLLIDER, ClipContext.Fluid.NONE, mc.player));
+            if (blockClip.getType() != HitResult.Type.MISS) {
+                reachEnd = blockClip.getLocation();
+            }
 
+            List<LivingEntity> candidates = new ArrayList<>();
+            for (LivingEntity tracked : MobModifierApplier.getTrackedScaledEntities()) {
+                if (tracked != null && tracked != mc.player && tracked.isAlive() && !tracked.isRemoved()
+                        && tracked.level() == mc.level
+                        && tracked.position().distanceToSqr(eyePos) <= 64.0 * 64.0) {
+                    candidates.add(tracked);
+                }
+            }
             AABB searchBox = mc.player.getBoundingBox().expandTowards(viewVec.scale(reach)).inflate(6.0);
-            LivingEntity bestTarget = null;
-            double closestDistSq = Double.MAX_VALUE;
+            for (LivingEntity nearby : mc.level.getEntitiesOfClass(LivingEntity.class, searchBox,
+                    e -> e != mc.player && e.isAlive() && MobModifierApplier.isScaledOrMultipart(e))) {
+                if (!candidates.contains(nearby)) {
+                    candidates.add(nearby);
+                }
+            }
 
-            for (LivingEntity target : mc.level.getEntitiesOfClass(LivingEntity.class, searchBox,
-                    e -> e != mc.player && e.isAlive() && (CerbonsApiBridge.isCerbonsMultipart(e)
-                            || SpineSegmentManager.hasSpineSegments(e)
-                            || !MobModifierApplier.getAllSubParts(e).isEmpty()))) {
+            LivingEntity bestTarget = null;
+            double closestDistSq = maxDistSq;
+
+            for (LivingEntity target : candidates) {
                 for (AABB seg : MobModifierApplier.getActiveHitboxSegments(target)) {
                     Optional<Vec3> clip = seg.inflate(0.35).clip(eyePos, reachEnd);
                     if (clip.isPresent()) {
@@ -108,10 +171,7 @@ public final class KeyBindings {
                     }
                 }
             }
-
-            if (bestTarget != null) {
-                PacketDistributor.sendToServer(new MeleeAttackSegmentPayload(bestTarget.getId()));
-            }
+            return bestTarget;
         }
     }
 }

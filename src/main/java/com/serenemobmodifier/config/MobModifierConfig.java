@@ -21,6 +21,7 @@ public class MobModifierConfig {
     public static final ModConfigSpec SPEC;
     public static final ModConfigSpec.ConfigValue<List<? extends String>> MODIFIER_RULES;
     public static final ModConfigSpec.ConfigValue<List<? extends String>> SPAWN_CAPS;
+    public static final ModConfigSpec.DoubleValue THIRD_PARTY_HOSTILE_MIN_DISTANCE;
     public static final ModConfigSpec.BooleanValue GLOBAL_ENABLE;
     public static final ModConfigSpec.BooleanValue LOG_MODIFICATIONS;
 
@@ -60,14 +61,28 @@ public class MobModifierConfig {
                 .defineListAllowEmpty(
                         "spawnCaps",
                         List.of(
-                                "mythsofthesea:*leviathan*|2|100000|500",
-                                "mythsofthesea:*kraken*|2|100000|500"
+                                "mythsofthesea:*leviathan*|2|100000|5000",
+                                "mythsofthesea:*kraken*|2|100000|5000"
                         ),
                         obj -> obj instanceof String str && str.contains("|")
                 );
 
+        THIRD_PARTY_HOSTILE_MIN_DISTANCE = builder
+                .comment("Minimum distance from Overworld (0, 0) before 3rd-party (non-minecraft) mobs marked as hostile",
+                        "can naturally spawn. Set to 0 to disable. Spawn eggs and /summon are unaffected.")
+                .defineInRange("thirdPartyHostileMinDistance", 5000.0, 0.0, 30000000.0);
+
         builder.pop();
         SPEC = builder.build();
+    }
+
+    public static double getThirdPartyHostileMinDistance() {
+        try {
+            if (THIRD_PARTY_HOSTILE_MIN_DISTANCE != null && SPEC.isLoaded()) {
+                return THIRD_PARTY_HOSTILE_MIN_DISTANCE.get();
+            }
+        } catch (Throwable ignored) {}
+        return 5000.0;
     }
 
     /**

@@ -9,6 +9,8 @@ import net.minecraft.world.level.block.HorizontalDirectionalBlock;
 import net.minecraft.world.level.block.VineBlock;
 import net.minecraft.world.level.block.state.properties.BlockStateProperties;
 import net.minecraft.world.level.block.state.BlockState;
+import net.minecraft.world.level.chunk.LevelChunk;
+import net.minecraft.world.level.chunk.LevelChunkSection;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
@@ -105,7 +107,7 @@ public class SableShipData {
      * Caching prevents scanning all blocks every single tick.
      */
     public synchronized ShipScanResult getScan(long currentGameTime) {
-        if (this.cachedScan != null && currentGameTime >= this.lastScanTime && (currentGameTime - this.lastScanTime) < 40L) {
+        if (this.cachedScan != null && currentGameTime >= this.lastScanTime && (currentGameTime - this.lastScanTime) < 100L) {
             return this.cachedScan;
         }
         this.cachedScan = performScan();
@@ -156,22 +158,41 @@ public class SableShipData {
 
         BlockPos.MutableBlockPos mpos = new BlockPos.MutableBlockPos();
 
-        // 1. Scan for Ladders, Vines, and Climbables in the waterline/deck zone
-        for (int y = scanMinY; y <= scanMaxY; y++) {
-            for (int x = minX; x <= maxX; x++) {
-                for (int z = minZ; z <= maxZ; z++) {
-                    mpos.set(x, y, z);
-                    if (!this.subLevelWorld.hasChunkAt(mpos)) continue;
-                    BlockState state = this.subLevelWorld.getBlockState(mpos);
-                    Direction facing = climbableFacing(state);
-                    if (facing != null) {
-                        long colKey = (((long) x) << 32) | (z & 0xFFFFFFFFL);
-                        int[] col = ladderColumns.get(colKey);
-                        if (col == null) {
-                            ladderColumns.put(colKey, new int[]{y, y, facing.get2DDataValue()});
-                        } else {
-                            if (y < col[0]) col[0] = y;
-                            if (y > col[1]) col[1] = y;
+        // 1. Scan for Ladders, Vines, and Climbables chunk-section-by-section, skipping empty air sections.
+        int minCx = minX >> 4, maxCx = maxX >> 4;
+        int minCz = minZ >> 4, maxCz = maxZ >> 4;
+        for (int cx = minCx; cx <= maxCx; cx++) {
+            for (int cz = minCz; cz <= maxCz; cz++) {
+                LevelChunk chunk = this.subLevelWorld.getChunkSource().getChunkNow(cx, cz);
+                if (chunk == null) continue;
+                int cMinX = Math.max(minX, cx << 4), cMaxX = Math.min(maxX, (cx << 4) + 15);
+                int cMinZ = Math.max(minZ, cz << 4), cMaxZ = Math.min(maxZ, (cz << 4) + 15);
+                LevelChunkSection[] sections = chunk.getSections();
+                for (int si = 0; si < sections.length; si++) {
+                    LevelChunkSection sec = sections[si];
+                    if (sec == null || sec.hasOnlyAir()) continue;
+                    int baseY = chunk.getSectionYFromSectionIndex(si) << 4;
+                    int sMinY = Math.max(scanMinY, baseY), sMaxY = Math.min(scanMaxY, baseY + 15);
+                    if (sMinY > sMaxY) continue;
+                    for (int y = sMinY; y <= sMaxY; y++) {
+                        int ly = y & 15;
+                        for (int x = cMinX; x <= cMaxX; x++) {
+                            int lx = x & 15;
+                            for (int z = cMinZ; z <= cMaxZ; z++) {
+                                BlockState state = sec.getBlockState(lx, ly, z & 15);
+                                if (state.isAir()) continue;
+                                Direction facing = climbableFacing(state);
+                                if (facing != null) {
+                                    long colKey = (((long) x) << 32) | (z & 0xFFFFFFFFL);
+                                    int[] col = ladderColumns.get(colKey);
+                                    if (col == null) {
+                                        ladderColumns.put(colKey, new int[]{y, y, facing.get2DDataValue()});
+                                    } else {
+                                        if (y < col[0]) col[0] = y;
+                                        if (y > col[1]) col[1] = y;
+                                    }
+                                }
+                            }
                         }
                     }
                 }

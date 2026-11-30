@@ -4,6 +4,7 @@ import com.mojang.logging.LogUtils;
 import com.serenemobmodifier.command.MobModifierCommand;
 import com.serenemobmodifier.config.MobModifierConfig;
 import com.serenemobmodifier.event.EntitySpawnHandler;
+import com.serenemobmodifier.logic.BossSpawnCapSavedData;
 import com.serenemobmodifier.logic.sable.SableBridge;
 import com.serenemobmodifier.util.HitboxParticleOutliner;
 import net.neoforged.bus.api.IEventBus;
@@ -33,6 +34,7 @@ public class SereneMobModifier {
     private void onServerStopped(ServerStoppedEvent event) {
         SableBridge.clearCache();
         HitboxParticleOutliner.clear();
+        BossSpawnCapSavedData.clearCache();
     }
 
     private void onRegisterCommands(RegisterCommandsEvent event) {

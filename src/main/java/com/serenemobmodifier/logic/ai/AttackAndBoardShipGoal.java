@@ -303,6 +303,19 @@ public class AttackAndBoardShipGoal extends Goal {
         return this.searchRadius == searchRadius && this.attackPlayers == attackPlayers;
     }
 
+    /** True when this mob is actively pursuing/attacking a ship or boat near {@code pos}. */
+    public boolean isActivelyAttackingNear(Vec3 pos, double maxDist) {
+        if (this.stage == Stage.IDLE) return false;
+        double maxSq = maxDist * maxDist;
+        if (this.targetBoat != null && this.targetBoat.isAlive() && !this.targetBoat.isRemoved()) {
+            return this.targetBoat.position().distanceToSqr(pos) <= maxSq;
+        }
+        if (this.targetShip != null && !this.targetShip.isRemoved()) {
+            return this.targetShip.getWorldBounds().distanceToSqr(pos) <= maxSq;
+        }
+        return false;
+    }
+
     /**
      * Without this, Mob#serverAiStep only ticks running goals on every second game tick (the parity depends
      * on the mob's id and spawn tick). The goal relies on {@code tickCount % 10/20/30} checks for navigation
@@ -618,7 +631,8 @@ public class AttackAndBoardShipGoal extends Goal {
             if (this.mob.isInWater()) {
                 applyAquaticSwimVelocity(dx, dy, dz, distTotalSq, hullWorld.y - 0.2);
             } else {
-                if (this.mob.tickCount % 10 == 0) {
+                // Avoid triggering expensive 64-block A* land pathfinding on giant non-climbing sea monsters.
+                if (canMobClimbLadders(this.mob) && this.mob.tickCount % 10 == 0) {
                     this.mob.getNavigation().moveTo(hullWorld.x, hullWorld.y, hullWorld.z, 1.25);
                 }
             }

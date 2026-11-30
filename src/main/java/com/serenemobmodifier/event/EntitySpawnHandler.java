@@ -3,6 +3,7 @@ package com.serenemobmodifier.event;
 import com.serenemobmodifier.SereneMobModifier;
 import com.serenemobmodifier.logic.BossSpawnCapSavedData;
 import com.serenemobmodifier.logic.MobModifierApplier;
+import com.serenemobmodifier.logic.ai.AttackAndBoardShipGoal;
 import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
 import com.serenemobmodifier.logic.spine.SereneBodyPartEntity;
 import com.serenemobmodifier.logic.spine.SpineSegmentManager;
@@ -14,12 +15,16 @@ import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.sounds.SoundEvents;
 import net.minecraft.sounds.SoundSource;
 import net.minecraft.world.damagesource.DamageSource;
+import net.minecraft.world.entity.Entity;
 import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.EntityType;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.Mob;
 import net.minecraft.world.entity.MobSpawnType;
 import net.minecraft.world.entity.ai.attributes.Attributes;
+import net.minecraft.world.entity.ai.goal.WrappedGoal;
+import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.entity.player.Player;
 import net.minecraft.world.entity.projectile.AbstractArrow;
 import net.minecraft.world.entity.projectile.AbstractHurtingProjectile;
 import net.minecraft.world.entity.projectile.Projectile;
@@ -39,15 +44,33 @@ import net.neoforged.neoforge.event.entity.living.FinalizeSpawnEvent;
 import net.neoforged.neoforge.event.entity.living.LivingDeathEvent;
 import net.neoforged.neoforge.event.entity.living.MobSpawnEvent;
 import net.neoforged.neoforge.event.entity.player.AttackEntityEvent;
+import net.neoforged.neoforge.event.entity.player.CanPlayerSleepEvent;
 import net.neoforged.neoforge.event.entity.player.PlayerEvent;
+import net.neoforged.neoforge.event.level.LevelEvent;
 import net.neoforged.neoforge.event.tick.EntityTickEvent;
 
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import java.util.Optional;
+import java.util.Set;
+import java.util.WeakHashMap;
 
 public class EntitySpawnHandler {
+
+    private static final Set<Entity> EXEMPT_PLAYER_SPAWNS =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    private static boolean isExemptSpawnType(MobSpawnType type) {
+        return type == MobSpawnType.SPAWN_EGG
+                || type == MobSpawnType.COMMAND
+                || type == MobSpawnType.DISPENSER
+                || type == MobSpawnType.BUCKET
+                || type == MobSpawnType.BREEDING
+                || type == MobSpawnType.CONVERSION
+                || type == MobSpawnType.MOB_SUMMONED;
+    }
 
     private static Method PROJECTILE_ON_HIT_METHOD;
     static {
@@ -180,8 +203,8 @@ public class EntitySpawnHandler {
         // Gather candidate targets
         List<LivingEntity> candidates = new ArrayList<>();
 
-        // 1. All tracked scaled/multipart mobs alive in the current level within 128 blocks
-        // (Solves chunk section spatial culling when long creatures span across neighboring chunk boundaries)
+        // All tracked scaled/multipart mobs alive in the current level within 128 blocks.
+        // Skip scanning chunk sections every projectile tick when no scaled/multipart mobs are near.
         for (LivingEntity tracked : MobModifierApplier.getTrackedScaledEntities()) {
             if (tracked != null && tracked.isAlive() && !tracked.isRemoved()
                     && tracked.level() == projectile.level()
@@ -189,15 +212,6 @@ public class EntitySpawnHandler {
                 if (tracked.position().distanceToSqr(startVec) <= 128.0 * 128.0) {
                     candidates.add(tracked);
                 }
-            }
-        }
-
-        // 2. Spatial query fallback restricted to scaled/multipart entities (never intercept normal vanilla mobs)
-        AABB broadBox = projectile.getBoundingBox().expandTowards(mov).inflate(32.0);
-        for (LivingEntity nearby : projectile.level().getEntitiesOfClass(LivingEntity.class, broadBox,
-                e -> e.isAlive() && !e.isRemoved() && e != projectile.getOwner() && MobModifierApplier.isScaledOrMultipart(e))) {
-            if (!candidates.contains(nearby)) {
-                candidates.add(nearby);
             }
         }
 
@@ -302,45 +316,127 @@ public class EntitySpawnHandler {
         }
     }
 
+    /**
+     * Blocks sleeping when hostile sea monsters (Leviathan, Kraken, modded aquatic bosses) or
+     * MobModifier-hostile mobs are attacking the player or their ship—even when they don't extend
+     * vanilla Monster or the bed sits in a Sable ship's sublevel plot.
+     */
+    @SubscribeEvent
+    public static void onCanPlayerSleep(CanPlayerSleepEvent event) {
+        if (event.getProblem() != null) return;
+        if (!(event.getEntity() instanceof ServerPlayer player)) return;
+        if (player.isCreative() || player.isSpectator()) return;
+
+        ServerLevel level = player.serverLevel();
+        Vec3 playerPos = player.position();
+
+        AABB localBox = new AABB(
+                playerPos.x - 16.0, playerPos.y - 10.0, playerPos.z - 16.0,
+                playerPos.x + 16.0, playerPos.y + 10.0, playerPos.z + 16.0);
+        List<LivingEntity> candidates = new ArrayList<>(
+                level.getEntitiesOfClass(LivingEntity.class, localBox,
+                        e -> e != player && e.isAlive() && !e.isRemoved()));
+
+        for (LivingEntity tracked : MobModifierApplier.getTrackedScaledEntities()) {
+            if (tracked != null && tracked != player && tracked.isAlive() && !tracked.isRemoved()
+                    && tracked.level() == level
+                    && tracked.position().distanceToSqr(playerPos) <= 96.0 * 96.0
+                    && !candidates.contains(tracked)) {
+                candidates.add(tracked);
+            }
+        }
+
+        for (LivingEntity entity : candidates) {
+            if (isThreatPreventingSleep(entity, player, playerPos)) {
+                event.setProblem(Player.BedSleepingProblem.NOT_SAFE);
+                return;
+            }
+        }
+    }
+
+    private static boolean isThreatPreventingSleep(LivingEntity entity, ServerPlayer player, Vec3 playerPos) {
+        boolean isBossOrMultipart = CerbonsApiBridge.isCerbonsMultipart(entity) || SpineSegmentManager.hasSpineSegments(entity);
+        boolean isHostileMob = entity instanceof Enemy || isBossOrMultipart;
+
+        if (entity instanceof Mob mob) {
+            if (mob.getTarget() == player) {
+                double maxRange = isBossOrMultipart ? 96.0 : 48.0;
+                if (mob.position().distanceToSqr(playerPos) <= maxRange * maxRange) {
+                    return true;
+                }
+            }
+            for (WrappedGoal wg : mob.goalSelector.getAvailableGoals()) {
+                if (wg.getGoal() instanceof AttackAndBoardShipGoal goal && goal.isActivelyAttackingNear(playerPos, 36.0)) {
+                    return true;
+                }
+            }
+            if (!isHostileMob) {
+                for (WrappedGoal wg : mob.targetSelector.getAvailableGoals()) {
+                    if (wg.getGoal() instanceof MobModifierApplier.SereneAttackPlayerGoal) {
+                        isHostileMob = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if (!isHostileMob) return false;
+
+        double proxSq = isBossOrMultipart ? (24.0 * 24.0) : (10.0 * 10.0);
+        for (AABB seg : MobModifierApplier.getActiveHitboxSegments(entity)) {
+            if (seg.distanceToSqr(playerPos) <= proxSq) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     @SubscribeEvent
     public static void onSpawnPlacementCheck(MobSpawnEvent.SpawnPlacementCheck event) {
-        MobSpawnType type = event.getSpawnType();
-        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
+        if (isExemptSpawnType(event.getSpawnType())) return;
         ServerLevel serverLevel = event.getLevel().getLevel();
         String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntityType()).toString();
-        if (BossSpawnCapSavedData.isBlocked(serverLevel, entityId, event.getPos().getX(), event.getPos().getZ())) {
+        int x = event.getPos().getX();
+        int z = event.getPos().getZ();
+        if (BossSpawnCapSavedData.isBlockedByThirdPartyDistance(serverLevel, entityId, event.getEntityType(), null, x, z)
+                || BossSpawnCapSavedData.isBlocked(serverLevel, entityId, x, z)) {
             event.setResult(MobSpawnEvent.SpawnPlacementCheck.Result.FAIL);
         }
     }
 
     @SubscribeEvent
     public static void onPositionCheck(MobSpawnEvent.PositionCheck event) {
-        MobSpawnType type = event.getSpawnType();
-        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
+        if (isExemptSpawnType(event.getSpawnType())) return;
         ServerLevel serverLevel = event.getLevel().getLevel();
-        String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntity().getType()).toString();
-        if (BossSpawnCapSavedData.isBlocked(serverLevel, entityId, event.getX(), event.getZ())) {
+        Mob mob = event.getEntity();
+        String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(mob.getType()).toString();
+        if (BossSpawnCapSavedData.isBlockedByThirdPartyDistance(serverLevel, entityId, mob.getType(), mob, event.getX(), event.getZ())
+                || BossSpawnCapSavedData.isBlocked(serverLevel, entityId, event.getX(), event.getZ())) {
             event.setResult(MobSpawnEvent.PositionCheck.Result.FAIL);
         }
     }
 
     @SubscribeEvent
     public static void onFinalizeSpawn(FinalizeSpawnEvent event) {
-        MobSpawnType type = event.getSpawnType();
-        if (type != MobSpawnType.NATURAL && type != MobSpawnType.CHUNK_GENERATION) return;
         Mob mob = event.getEntity();
+        if (isExemptSpawnType(event.getSpawnType())) {
+            EXEMPT_PLAYER_SPAWNS.add(mob);
+            return;
+        }
         ServerLevel serverLevel = event.getLevel().getLevel();
         String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(mob.getType()).toString();
-        if (BossSpawnCapSavedData.getMatchingRules(entityId).isEmpty()) return;
-
-        if (BossSpawnCapSavedData.tryClaim(serverLevel, entityId, mob.getUUID(), event.getX(), event.getZ())) {
-            mob.setPersistenceRequired();
-        } else {
+        if (BossSpawnCapSavedData.isBlockedByThirdPartyDistance(serverLevel, entityId, mob.getType(), mob, event.getX(), event.getZ())
+                || !BossSpawnCapSavedData.tryClaim(serverLevel, entityId, mob.getUUID(), event.getX(), event.getZ())) {
             try {
                 event.setSpawnCancelled(true);
             } catch (UnsupportedOperationException e) {
                 mob.discard();
             }
+            return;
+        }
+
+        if (!BossSpawnCapSavedData.getMatchingRules(entityId).isEmpty()) {
+            mob.setPersistenceRequired();
         }
     }
 
@@ -349,6 +445,20 @@ public class EntitySpawnHandler {
         if (event.getEntity().level() instanceof ServerLevel serverLevel) {
             String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(event.getEntity().getType()).toString();
             BossSpawnCapSavedData.release(serverLevel, entityId, event.getEntity().getUUID());
+        }
+    }
+
+    @SubscribeEvent
+    public static void onLevelLoad(LevelEvent.Load event) {
+        if (event.getLevel() instanceof ServerLevel serverLevel) {
+            BossSpawnCapSavedData.preload(serverLevel);
+        }
+    }
+
+    @SubscribeEvent
+    public static void onLevelUnload(LevelEvent.Unload event) {
+        if (event.getLevel() instanceof ServerLevel serverLevel) {
+            BossSpawnCapSavedData.unload(serverLevel);
         }
     }
 
@@ -364,9 +474,20 @@ public class EntitySpawnHandler {
 
         if (!(event.getEntity() instanceof LivingEntity living)) return;
 
-        if (event.loadedFromDisk() && living instanceof Mob && event.getLevel() instanceof ServerLevel serverLevel) {
+        if (living instanceof Mob mob && event.getLevel() instanceof ServerLevel serverLevel) {
             String entityId = BuiltInRegistries.ENTITY_TYPE.getKey(living.getType()).toString();
-            BossSpawnCapSavedData.recordExisting(serverLevel, entityId, living.getUUID(), living.getX(), living.getZ());
+            if (event.loadedFromDisk()) {
+                BossSpawnCapSavedData.recordExisting(serverLevel, entityId, living.getUUID(), living.getX(), living.getZ());
+            } else if (!EXEMPT_PLAYER_SPAWNS.remove(mob)) {
+                if (BossSpawnCapSavedData.isBlockedByThirdPartyDistance(serverLevel, entityId, mob.getType(), mob, mob.getX(), mob.getZ())
+                        || !BossSpawnCapSavedData.tryClaim(serverLevel, entityId, mob.getUUID(), mob.getX(), mob.getZ())) {
+                    event.setCanceled(true);
+                    return;
+                }
+                if (!BossSpawnCapSavedData.getMatchingRules(entityId).isEmpty()) {
+                    mob.setPersistenceRequired();
+                }
+            }
         }
 
         MobModifierApplier.trackScaledEntity(living);

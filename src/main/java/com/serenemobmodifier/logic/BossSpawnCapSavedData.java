@@ -8,9 +8,15 @@ import net.minecraft.nbt.ListTag;
 import net.minecraft.nbt.StringTag;
 import net.minecraft.nbt.Tag;
 import net.minecraft.server.level.ServerLevel;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.Mob;
+import net.minecraft.world.entity.MobCategory;
+import net.minecraft.world.entity.monster.Enemy;
+import net.minecraft.world.level.Level;
 import net.minecraft.world.level.saveddata.SavedData;
 
 import java.util.*;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
  * Persists regional spawn caps (e.g. max 2 Leviathans / Krakens within 100,000 blocks of 0,0)
@@ -28,12 +34,49 @@ public class BossSpawnCapSavedData extends SavedData {
 
     public record SpawnCapRule(String pattern, int maxCount, double radius, double minDistance) {}
 
+    private static final Map<ServerLevel, BossSpawnCapSavedData> LEVEL_CACHE = new ConcurrentHashMap<>();
+
     private final Map<String, Set<UUID>> trackedByPattern = new HashMap<>();
 
     public BossSpawnCapSavedData() {}
 
+    public static BossSpawnCapSavedData preload(ServerLevel level) {
+        BossSpawnCapSavedData data = level.getDataStorage().computeIfAbsent(FACTORY, DATA_NAME);
+        LEVEL_CACHE.put(level, data);
+        return data;
+    }
+
+    public static void unload(ServerLevel level) {
+        LEVEL_CACHE.remove(level);
+    }
+
+    public static void clearCache() {
+        LEVEL_CACHE.clear();
+    }
+
     public static BossSpawnCapSavedData get(ServerLevel level) {
-        return level.getDataStorage().computeIfAbsent(FACTORY, DATA_NAME);
+        BossSpawnCapSavedData cached = LEVEL_CACHE.get(level);
+        if (cached != null) return cached;
+        if (level.getServer() != null && !level.getServer().isSameThread()) return null;
+        return preload(level);
+    }
+
+    /**
+     * True when a 3rd-party (non-minecraft) hostile mob tries to spawn inside the configured
+     * Overworld safe zone around (0, 0). Respects the MobModifier rule's "Hostile to Players" toggle,
+     * falling back to native Monster/Enemy classification when no rule matches.
+     */
+    public static boolean isBlockedByThirdPartyDistance(ServerLevel level, String entityId, EntityType<?> type,
+                                                        Mob mobOrNull, double x, double z) {
+        if (level == null || level.dimension() != Level.OVERWORLD) return false;
+        if (entityId == null || entityId.startsWith("minecraft:")) return false;
+        double minDist = MobModifierConfig.getThirdPartyHostileMinDistance();
+        if (minDist <= 0.0) return false;
+        if ((x * x + z * z) >= (minDist * minDist)) return false;
+
+        Boolean ruleHostile = MobModifierApplier.getRuleHostileFlag(entityId);
+        if (ruleHostile != null) return ruleHostile;
+        return (type != null && type.getCategory() == MobCategory.MONSTER) || (mobOrNull instanceof Enemy);
     }
 
     public static BossSpawnCapSavedData load(CompoundTag tag, HolderLookup.Provider provider) {
@@ -55,7 +98,7 @@ public class BossSpawnCapSavedData extends SavedData {
     }
 
     @Override
-    public CompoundTag save(CompoundTag tag, HolderLookup.Provider provider) {
+    public synchronized CompoundTag save(CompoundTag tag, HolderLookup.Provider provider) {
         CompoundTag tracked = new CompoundTag();
         for (Map.Entry<String, Set<UUID>> entry : trackedByPattern.entrySet()) {
             ListTag list = new ListTag();
@@ -70,6 +113,7 @@ public class BossSpawnCapSavedData extends SavedData {
 
     public static List<SpawnCapRule> getMatchingRules(String entityId) {
         if (entityId == null || entityId.isEmpty()) return Collections.emptyList();
+        if (!MobModifierConfig.SPEC.isLoaded()) return Collections.emptyList();
         List<? extends String> raw = MobModifierConfig.SPAWN_CAPS.get();
         if (raw == null || raw.isEmpty()) return Collections.emptyList();
 
@@ -94,22 +138,25 @@ public class BossSpawnCapSavedData extends SavedData {
         if (rules.isEmpty()) return false;
 
         BossSpawnCapSavedData data = get(level);
+        if (data == null) return false;
         double distSq = x * x + z * z;
-        for (SpawnCapRule rule : rules) {
-            if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
-                return true;
-            }
-            if (distSq <= rule.radius() * rule.radius()) {
-                Set<UUID> existing = data.trackedByPattern.get(rule.pattern());
-                if (existing != null && existing.size() >= rule.maxCount()) {
+        synchronized (data) {
+            for (SpawnCapRule rule : rules) {
+                if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
                     return true;
                 }
-                if (rule.maxCount() == 0) {
-                    return true;
+                if (distSq <= rule.radius() * rule.radius()) {
+                    Set<UUID> existing = data.trackedByPattern.get(rule.pattern());
+                    if (existing != null && existing.size() >= rule.maxCount()) {
+                        return true;
+                    }
+                    if (rule.maxCount() == 0) {
+                        return true;
+                    }
                 }
             }
+            return false;
         }
-        return false;
     }
 
     public static boolean tryClaim(ServerLevel level, String entityId, UUID uuid, double x, double z) {
@@ -117,37 +164,40 @@ public class BossSpawnCapSavedData extends SavedData {
         if (rules.isEmpty()) return true;
 
         BossSpawnCapSavedData data = get(level);
+        if (data == null) return true;
         double distSq = x * x + z * z;
 
-        for (SpawnCapRule rule : rules) {
-            if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
-                return false;
-            }
-            if (distSq <= rule.radius() * rule.radius()) {
-                Set<UUID> existing = data.trackedByPattern.get(rule.pattern());
-                int count = existing == null ? 0 : existing.size();
-                boolean alreadyTracked = existing != null && existing.contains(uuid);
-                if (!alreadyTracked && count >= rule.maxCount()) {
+        synchronized (data) {
+            for (SpawnCapRule rule : rules) {
+                if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
                     return false;
                 }
-            }
-        }
-
-        boolean changed = false;
-        for (SpawnCapRule rule : rules) {
-            if (distSq <= rule.radius() * rule.radius()) {
-                Set<UUID> set = data.trackedByPattern.computeIfAbsent(rule.pattern(), k -> new HashSet<>());
-                if (set.add(uuid)) {
-                    changed = true;
+                if (distSq <= rule.radius() * rule.radius()) {
+                    Set<UUID> existing = data.trackedByPattern.get(rule.pattern());
+                    int count = existing == null ? 0 : existing.size();
+                    boolean alreadyTracked = existing != null && existing.contains(uuid);
+                    if (!alreadyTracked && count >= rule.maxCount()) {
+                        return false;
+                    }
                 }
             }
+
+            boolean changed = false;
+            for (SpawnCapRule rule : rules) {
+                if (distSq <= rule.radius() * rule.radius()) {
+                    Set<UUID> set = data.trackedByPattern.computeIfAbsent(rule.pattern(), k -> new HashSet<>());
+                    if (set.add(uuid)) {
+                        changed = true;
+                    }
+                }
+            }
+            if (changed) {
+                data.setDirty();
+                SereneMobModifier.LOGGER.info("[SereneMobModifier] Claimed regional boss spawn slot for {} at ({}, {}) [UUID: {}]",
+                        entityId, (int) x, (int) z, uuid);
+            }
+            return true;
         }
-        if (changed) {
-            data.setDirty();
-            SereneMobModifier.LOGGER.info("[SereneMobModifier] Claimed regional boss spawn slot for {} at ({}, {}) [UUID: {}]",
-                    entityId, (int) x, (int) z, uuid);
-        }
-        return true;
     }
 
     public static void recordExisting(ServerLevel level, String entityId, UUID uuid, double x, double z) {
@@ -155,32 +205,38 @@ public class BossSpawnCapSavedData extends SavedData {
         if (rules.isEmpty()) return;
 
         BossSpawnCapSavedData data = get(level);
+        if (data == null) return;
         double distSq = x * x + z * z;
-        boolean changed = false;
-        for (SpawnCapRule rule : rules) {
-            if (distSq <= rule.radius() * rule.radius()) {
-                Set<UUID> set = data.trackedByPattern.computeIfAbsent(rule.pattern(), k -> new HashSet<>());
-                if (set.add(uuid)) {
-                    changed = true;
+        synchronized (data) {
+            boolean changed = false;
+            for (SpawnCapRule rule : rules) {
+                if (distSq <= rule.radius() * rule.radius()) {
+                    Set<UUID> set = data.trackedByPattern.computeIfAbsent(rule.pattern(), k -> new HashSet<>());
+                    if (set.add(uuid)) {
+                        changed = true;
+                    }
                 }
             }
-        }
-        if (changed) {
-            data.setDirty();
+            if (changed) {
+                data.setDirty();
+            }
         }
     }
 
     public static void release(ServerLevel level, String entityId, UUID uuid) {
         BossSpawnCapSavedData data = get(level);
-        boolean changed = false;
-        for (Set<UUID> set : data.trackedByPattern.values()) {
-            if (set.remove(uuid)) {
-                changed = true;
+        if (data == null) return;
+        synchronized (data) {
+            boolean changed = false;
+            for (Set<UUID> set : data.trackedByPattern.values()) {
+                if (set.remove(uuid)) {
+                    changed = true;
+                }
             }
-        }
-        if (changed) {
-            data.setDirty();
-            SereneMobModifier.LOGGER.info("[SereneMobModifier] Released regional boss spawn slot for {} [UUID: {}]", entityId, uuid);
+            if (changed) {
+                data.setDirty();
+                SereneMobModifier.LOGGER.info("[SereneMobModifier] Released regional boss spawn slot for {} [UUID: {}]", entityId, uuid);
+            }
         }
     }
 
@@ -207,4 +263,3 @@ public class BossSpawnCapSavedData extends SavedData {
         return p == pattern.length();
     }
 }
-

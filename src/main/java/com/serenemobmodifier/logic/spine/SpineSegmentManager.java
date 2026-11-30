@@ -45,11 +45,8 @@ public class SpineSegmentManager {
         }
 
         // If CerbonsAPI multipart entities manage their own 3D oriented segments and has live parts, let Cerbons handle it
-        if (CerbonsApiBridge.isCerbonsMultipart(living)) {
-            List<?> cerbonSegs = CerbonsApiBridge.getSegments(living);
-            if (cerbonSegs != null && !cerbonSegs.isEmpty()) {
-                return false;
-            }
+        if (CerbonsApiBridge.hasLiveParts(living)) {
+            return false;
         }
         if (living.getBoundingBox() != null && living.getBoundingBox().getClass().getSimpleName().contains("CompoundOrientedBox")) {
             return false;

@@ -1,6 +1,7 @@
 package com.serenemobmodifier.logic.cerbon;
 
 import com.serenemobmodifier.SereneMobModifier;
+import net.minecraft.world.entity.EntityDimensions;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
@@ -22,6 +23,8 @@ public class CerbonsApiBridge {
     public record CerbonsSegment(String name, boolean isHead, Vec3 center, Vec3 halfExtents, Vec3[] corners,
             AABB tightBox) {
     }
+
+    private record CachedSegments(long gameTime, List<CerbonsSegment> segments) {}
 
     private static boolean initialized = false;
     private static boolean available = false;
@@ -70,6 +73,8 @@ public class CerbonsApiBridge {
     private static final Map<Object, Vec3> BASE_PART_OFFSETS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, Vec3> BASE_PART_PIVOTS = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Object, Vec3> LAST_SCALED_PIVOTS = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<LivingEntity, Float> LAST_SCALED_ENTITY = Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<LivingEntity, CachedSegments> SEGMENT_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Class<?>, Boolean> CLASS_AWARE_CACHE = new ConcurrentHashMap<>();
 
     private static synchronized void init() {
@@ -164,15 +169,36 @@ public class CerbonsApiBridge {
         });
     }
 
+    /** Cheap check used by SpineSegmentManager without building 3D oriented corner arrays every tick. */
+    public static boolean hasLiveParts(LivingEntity entity) {
+        if (!isCerbonsMultipart(entity)) return false;
+        try {
+            Object bounds = getBoundsMethod.invoke(entity);
+            if (bounds == null) return false;
+            Object partMapObj = partMapField.get(bounds);
+            return partMapObj instanceof Map<?, ?> partMap && !partMap.isEmpty();
+        } catch (Throwable ignored) {
+            return false;
+        }
+    }
+
     /**
      * Scales CerbonsAPI's internal EntityPart local boxes, hierarchical offsets,
-     * pivot offsets,
-     * and updates the broad-phase overrideBox to tightly encompass the scaled 3D
-     * body.
+     * and pivot offsets, while keeping the physics/fluid collision box compact so
+     * Entity.move(), checkInsideBlocks(), and Sable ship collisions stay fast.
      */
     public static void scaleEntityBounds(LivingEntity entity, float scale) {
         if (!isCerbonsMultipart(entity))
             return;
+
+        // Disable frustum culling so giant scaled multipart models never pop out when their root is off-screen.
+        entity.noCulling = true;
+
+        Float prevScale = LAST_SCALED_ENTITY.get(entity);
+        if (Math.abs(scale - 1.0F) <= 0.001F && (prevScale == null || Math.abs(prevScale - 1.0F) <= 0.001F)) {
+            return;
+        }
+        LAST_SCALED_ENTITY.put(entity, scale);
 
         try {
             Object bounds = getBoundsMethod.invoke(entity);
@@ -254,40 +280,22 @@ public class CerbonsApiBridge {
                 changedField.setBoolean(part, true);
             }
 
-            // 4. Extract live scaled segments and compute tight enclosure encompassing all segments
-            List<CerbonsSegment> segments = getSegments(entity);
-            AABB tightEnclosure = null;
-            if (!segments.isEmpty()) {
-                double minX = Double.POSITIVE_INFINITY, minY = Double.POSITIVE_INFINITY,
-                        minZ = Double.POSITIVE_INFINITY;
-                double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY,
-                        maxZ = Double.NEGATIVE_INFINITY;
-                for (CerbonsSegment seg : segments) {
-                    AABB tb = seg.tightBox();
-                    if (tb.minX < minX)
-                        minX = tb.minX;
-                    if (tb.minY < minY)
-                        minY = tb.minY;
-                    if (tb.minZ < minZ)
-                        minZ = tb.minZ;
-                    if (tb.maxX > maxX)
-                        maxX = tb.maxX;
-                    if (tb.maxY > maxY)
-                        maxY = tb.maxY;
-                    if (tb.maxZ > maxZ)
-                        maxZ = tb.maxZ;
-                }
-                tightEnclosure = new AABB(minX - 2.0, minY - 2.0, minZ - 2.0, maxX + 2.0, maxY + 2.0, maxZ + 2.0);
-                Object overrideBox = overrideBoxField.get(bounds);
-                if (overrideBox != null) {
-                    mutableBoxBoxField.set(overrideBox, tightEnclosure);
-                }
+            SEGMENT_CACHE.remove(entity);
+
+            // 4. Keep the outer broad-phase AABB compact (capped to 6x5x6 around the root) so vanilla
+            //    move/fluid/inside-block loops and Sable ship collisions never scan 50x25x50 = 60,000+ blocks/tick.
+            //    Outer segment hits are handled via tracked segment raycasts in KeyBindings & EntitySpawnHandler.
+            EntityDimensions dims = entity.getDimensions(entity.getPose());
+            float boxW = Math.min(Math.max(dims.width(), 1.5f), 6.0f);
+            float boxH = Math.min(Math.max(dims.height(), 1.5f), 5.0f);
+            AABB compactBox = EntityDimensions.scalable(boxW, boxH).makeBoundingBox(entity.position());
+            Object overrideBox = overrideBoxField.get(bounds);
+            if (overrideBox != null) {
+                mutableBoxBoxField.set(overrideBox, compactBox);
             }
 
-            // 5. Invalidate and re-trigger getBox to rebuild CompoundOrientedBox with
-            // scaled OrientedBoxes and tight enclosure
-            AABB baseEnclosure = (tightEnclosure != null) ? tightEnclosure : entity.getBoundingBox();
-            Object compoundBox = getBoxMethod.invoke(bounds, baseEnclosure);
+            // 5. Rebuild CompoundOrientedBox with scaled OrientedBoxes and compact collision AABB
+            Object compoundBox = getBoxMethod.invoke(bounds, compactBox);
             if (compoundBox instanceof AABB scaledCompoundAABB) {
                 entity.setBoundingBox(scaledCompoundAABB);
             }
@@ -303,9 +311,16 @@ public class CerbonsApiBridge {
      * tight world AABBs.
      */
     public static List<CerbonsSegment> getSegments(LivingEntity entity) {
-        List<CerbonsSegment> list = new ArrayList<>();
         if (!isCerbonsMultipart(entity))
-            return list;
+            return Collections.emptyList();
+
+        long now = entity.level() != null ? entity.level().getGameTime() : Long.MIN_VALUE;
+        CachedSegments cached = SEGMENT_CACHE.get(entity);
+        if (cached != null && cached.gameTime() == now) {
+            return cached.segments();
+        }
+
+        List<CerbonsSegment> list = new ArrayList<>();
 
         try {
             Object bounds = getBoundsMethod.invoke(entity);
@@ -338,6 +353,17 @@ public class CerbonsApiBridge {
                 if (matrix == null)
                     continue;
 
+                // Read matrix once per part (9 reflection calls instead of 72).
+                double m00 = m00Field.getDouble(matrix);
+                double m01 = m01Field.getDouble(matrix);
+                double m02 = m02Field.getDouble(matrix);
+                double m10 = m10Field.getDouble(matrix);
+                double m11 = m11Field.getDouble(matrix);
+                double m12 = m12Field.getDouble(matrix);
+                double m20 = m20Field.getDouble(matrix);
+                double m21 = m21Field.getDouble(matrix);
+                double m22 = m22Field.getDouble(matrix);
+
                 // Compute 8 rotated 3D corners in world space
                 Vec3[] corners = new Vec3[8];
                 int idx = 0;
@@ -346,12 +372,16 @@ public class CerbonsApiBridge {
                 double maxX = Double.NEGATIVE_INFINITY, maxY = Double.NEGATIVE_INFINITY,
                         maxZ = Double.NEGATIVE_INFINITY;
 
-                for (int sx : new int[] { -1, 1 }) {
-                    for (int sy : new int[] { -1, 1 }) {
-                        for (int sz : new int[] { -1, 1 }) {
-                            Vec3 localCorner = new Vec3(sx * halfExtents.x, sy * halfExtents.y, sz * halfExtents.z);
-                            Vec3 rotatedCorner = transformMatrix(matrix, localCorner);
-                            Vec3 worldCorner = rotatedCorner.add(center);
+                for (int sx = -1; sx <= 1; sx += 2) {
+                    double lx = sx * halfExtents.x;
+                    for (int sy = -1; sy <= 1; sy += 2) {
+                        double ly = sy * halfExtents.y;
+                        for (int sz = -1; sz <= 1; sz += 2) {
+                            double lz = sz * halfExtents.z;
+                            Vec3 worldCorner = new Vec3(
+                                    center.x + m00 * lx + m01 * ly + m02 * lz,
+                                    center.y + m10 * lx + m11 * ly + m12 * lz,
+                                    center.z + m20 * lx + m21 * ly + m22 * lz);
                             corners[idx++] = worldCorner;
 
                             if (worldCorner.x < minX)
@@ -379,24 +409,8 @@ public class CerbonsApiBridge {
                     + entity.getType().getDescriptionId(), t);
         }
 
+        SEGMENT_CACHE.put(entity, new CachedSegments(now, list));
         return list;
-    }
-
-    private static Vec3 transformMatrix(Object matrix, Vec3 v) throws Exception {
-        double m00 = m00Field.getDouble(matrix);
-        double m01 = m01Field.getDouble(matrix);
-        double m02 = m02Field.getDouble(matrix);
-        double m10 = m10Field.getDouble(matrix);
-        double m11 = m11Field.getDouble(matrix);
-        double m12 = m12Field.getDouble(matrix);
-        double m20 = m20Field.getDouble(matrix);
-        double m21 = m21Field.getDouble(matrix);
-        double m22 = m22Field.getDouble(matrix);
-
-        double x = m00 * v.x + m01 * v.y + m02 * v.z;
-        double y = m10 * v.x + m11 * v.y + m12 * v.z;
-        double z = m20 * v.x + m21 * v.y + m22 * v.z;
-        return new Vec3(x, y, z);
     }
 
     /**

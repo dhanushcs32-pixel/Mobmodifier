@@ -236,6 +236,38 @@ public class MobModifierApplier {
     }
 
     /**
+     * Returns the {@code hostile_to_players} flag of the highest-priority matching rule
+     * (exact ID beats {@code namespace:*} wildcard), or {@code null} if no rule matches.
+     */
+    public static Boolean getRuleHostileFlag(String fullId) {
+        if (fullId == null || !MobModifierConfig.SPEC.isLoaded()) return null;
+        List<?> rules = MobModifierConfig.MODIFIER_RULES.get();
+        if (rules == null || rules.isEmpty()) return null;
+
+        int colonIdx = fullId.indexOf(':');
+        String namespace = colonIdx > 0 ? fullId.substring(0, colonIdx) : "";
+
+        for (int pass = 0; pass < 2; pass++) {
+            boolean wildcardPass = pass == 1;
+            for (Object ruleObj : rules) {
+                String[] tokens = String.valueOf(ruleObj).split("\\|");
+                if (tokens.length < 8) continue;
+                String pattern = tokens[0].trim();
+                boolean isWildcard = pattern.endsWith(":*");
+                if (isWildcard != wildcardPass) continue;
+
+                boolean match = isWildcard
+                        ? namespace.equalsIgnoreCase(pattern.substring(0, pattern.length() - 2))
+                        : fullId.equalsIgnoreCase(pattern);
+                if (match) {
+                    return Boolean.parseBoolean(tokens[6].trim());
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * Brings an entity in line with the current config: applies the matching rule if modifications are
      * enabled and a rule matches, otherwise strips everything this mod previously added.
      *
