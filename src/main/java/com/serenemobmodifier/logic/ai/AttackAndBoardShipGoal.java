@@ -21,6 +21,7 @@ import net.minecraft.world.entity.vehicle.Boat;
 import net.minecraft.world.phys.AABB;
 import net.minecraft.world.phys.Vec3;
 
+import java.util.ArrayList;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Locale;
@@ -95,71 +96,49 @@ public class AttackAndBoardShipGoal extends Goal {
 
         Vec3 mobPos = this.mob.position();
 
-        // 1. Scan for assembled Sable ships if in ServerLevel
+        // 1. Scan for assembled Sable ships carrying/occupied by Survival or Adventure players only
         SableShipData chosenShip = null;
+        double closestShipDistSq = Double.MAX_VALUE;
         if (this.mob.level() instanceof ServerLevel serverLevel && SableBridge.isSableLoaded()) {
             List<SableShipData> nearbyShips = SableBridge.findNearbyShips(serverLevel, mobPos, this.searchRadius);
-            if (!nearbyShips.isEmpty()) {
-                // Priority: ships with players aboard, else closest ship
-                double closestDistSq = Double.MAX_VALUE;
-                for (SableShipData ship : nearbyShips) {
-                    if (!isShipInWater(ship)) continue;
-                    AABB bounds = ship.getWorldBounds();
-                    boolean hasPlayers = false;
-                    for (Player player : serverLevel.players()) {
-                        if (bounds.inflate(2.0).contains(player.position())) {
-                            hasPlayers = true;
-                            break;
-                        }
-                    }
-                    double dsq = bounds.distanceToSqr(mobPos);
-                    if (hasPlayers) {
-                        chosenShip = ship;
-                        break;
-                    } else if (dsq < closestDistSq) {
-                        closestDistSq = dsq;
-                        chosenShip = ship;
-                    }
+            for (SableShipData ship : nearbyShips) {
+                if (!isShipInWater(ship) || !hasSurvivalPlayerOnShip(serverLevel, ship, 4.0)) continue;
+                double dsq = ship.getWorldBounds().distanceToSqr(mobPos);
+                if (dsq < closestShipDistSq) {
+                    closestShipDistSq = dsq;
+                    chosenShip = ship;
                 }
             }
         }
 
-        // 2. Scan for vanilla Boat entities
+        // 2. Scan for vanilla Boats piloted/occupied by Survival or Adventure players only
         Boat chosenBoat = null;
-        // Use the same sphere as canContinueToUse(); boats in the corners of the inflated cube used to be
-        // selected and then dropped immediately, making the goal start/stop every poll.
+        double closestBoatDistSq = Double.MAX_VALUE;
         final double radiusSq = this.searchRadius * this.searchRadius;
         List<Boat> nearbyBoats = this.mob.level().getEntitiesOfClass(
                 Boat.class,
                 this.mob.getBoundingBox().inflate(this.searchRadius),
-                b -> b.isAlive() && !b.isRemoved() && this.mob.distanceToSqr(b) < radiusSq
+                b -> b.isAlive() && !b.isRemoved() && this.mob.distanceToSqr(b) < radiusSq && hasSurvivalPlayerInBoat(b)
         );
-        if (!nearbyBoats.isEmpty()) {
-            double closestBoatDistSq = Double.MAX_VALUE;
-            for (Boat boat : nearbyBoats) {
-                double dsq = this.mob.distanceToSqr(boat);
-                if (!boat.getPassengers().isEmpty()) {
-                    chosenBoat = boat;
-                    break;
-                } else if (dsq < closestBoatDistSq) {
-                    closestBoatDistSq = dsq;
-                    chosenBoat = boat;
-                }
+        for (Boat boat : nearbyBoats) {
+            double dsq = this.mob.distanceToSqr(boat);
+            if (dsq < closestBoatDistSq) {
+                closestBoatDistSq = dsq;
+                chosenBoat = boat;
             }
         }
 
-        // Select best target (prioritizing vehicles with players/passengers)
         if (chosenShip != null && chosenBoat != null) {
-            if (chosenBoat.getPassengers().isEmpty()) {
-                setupShipTarget(chosenShip);
+            if (closestShipDistSq <= closestBoatDistSq) {
+                if (setupShipTarget(chosenShip)) return true;
+                setupBoatTarget(chosenBoat);
                 return true;
             } else {
                 setupBoatTarget(chosenBoat);
                 return true;
             }
         } else if (chosenShip != null) {
-            setupShipTarget(chosenShip);
-            return true;
+            return setupShipTarget(chosenShip);
         } else if (chosenBoat != null) {
             setupBoatTarget(chosenBoat);
             return true;
@@ -175,10 +154,21 @@ public class AttackAndBoardShipGoal extends Goal {
      */
     private boolean shouldYieldToNearbyTarget() {
         LivingEntity currentTarget = this.mob.getTarget();
-        if (currentTarget == null) return false;
+        if (currentTarget == null || !currentTarget.isAlive() || currentTarget.isRemoved()) return false;
+        if (currentTarget instanceof Player p && !isSurvivalPlayer(p)) return false;
         boolean targetInBoat = currentTarget.getVehicle() instanceof Boat;
-        boolean targetNearMob = this.mob.distanceToSqr(currentTarget) < 36.0;
-        return !targetInBoat && targetNearMob;
+        if (targetInBoat) return false;
+        // If target is elevated above the mob (e.g. standing on a ship deck), let this goal board/attack the ship.
+        if (currentTarget.getY() - this.mob.getY() > 1.5) {
+            return false;
+        }
+        if (this.targetShip != null && !this.targetShip.isRemoved()) {
+            AABB bounds = this.targetShip.getWorldBounds();
+            if (bounds != null && bounds.inflate(3.0).contains(currentTarget.position())) {
+                return false;
+            }
+        }
+        return this.mob.distanceToSqr(currentTarget) < 36.0;
     }
 
     private void setupBoatTarget(Boat boat) {
@@ -207,13 +197,40 @@ public class AttackAndBoardShipGoal extends Goal {
         return true;
     }
 
+    private static boolean isSurvivalPlayer(Player p) {
+        return p != null && p.isAlive() && !p.isRemoved() && !p.isCreative() && !p.isSpectator();
+    }
+
+    private static boolean hasSurvivalPlayerOnShip(ServerLevel level, SableShipData ship, double pad) {
+        if (level == null || ship == null || ship.isRemoved()) return false;
+        AABB bounds = ship.getWorldBounds();
+        if (bounds == null) return false;
+        AABB check = bounds.inflate(pad);
+        for (Player player : level.players()) {
+            if (isSurvivalPlayer(player) && check.contains(player.position())) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean hasSurvivalPlayerInBoat(Boat boat) {
+        if (boat == null || !boat.isAlive() || boat.isRemoved()) return false;
+        for (Entity passenger : boat.getPassengers()) {
+            if (passenger instanceof Player player && isSurvivalPlayer(player)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private boolean isShipInWater(SableShipData ship) {
         if (ship == null || ship.isRemoved()) return false;
         AABB bounds = ship.getWorldBounds();
         return bounds != null && bounds.minY <= this.mob.level().getSeaLevel() + 3.0;
     }
 
-    private void setupShipTarget(SableShipData ship) {
+    private boolean setupShipTarget(SableShipData ship) {
         this.targetShip = ship;
         this.targetBoat = null;
         this.climbTicks = 0;
@@ -221,9 +238,9 @@ public class AttackAndBoardShipGoal extends Goal {
 
         SableShipData.ShipScanResult scan = ship.getScan(this.mob.level().getGameTime());
 
-        // Priority A: Check for ladder boarding points (only for land/climbing-capable mobs)
+        // Priority A: Check for ladder boarding points (only for player-hostile climbing-capable mobs)
         LadderBoardingPoint bestLadder = null;
-        if (canMobClimbLadders(this.mob)) {
+        if (this.attackPlayers && canMobClimbLadders(this.mob)) {
             bestLadder = findClosestBoardingPoint(ship, scan.ladders);
             if (bestLadder == null) {
                 // Check for low gunwales if no ladder is present
@@ -235,11 +252,18 @@ public class AttackAndBoardShipGoal extends Goal {
             this.targetLadder = bestLadder;
             this.targetHullLocal = null;
             this.stage = Stage.APPROACH_SHIP_LADDER;
+            return true;
         } else {
             // Priority B: Hull ramming / attack
             this.targetLadder = null;
             this.targetHullLocal = findClosestHullBlock(ship, scan.waterlineHullPerimeter);
+            if (this.targetHullLocal == null) {
+                this.targetShip = null;
+                this.stage = Stage.IDLE;
+                return false;
+            }
             this.stage = Stage.APPROACH_SHIP_HULL;
+            return true;
         }
     }
 
@@ -286,11 +310,16 @@ public class AttackAndBoardShipGoal extends Goal {
         if (this.targetBoat != null) {
             return this.targetBoat.isAlive()
                     && !this.targetBoat.isRemoved()
+                    && hasSurvivalPlayerInBoat(this.targetBoat)
                     && this.mob.distanceToSqr(this.targetBoat) < (this.searchRadius * this.searchRadius);
         }
 
         if (this.targetShip != null) {
             if (!isShipInWater(this.targetShip)) return false;
+            if (this.targetLadder == null && this.targetHullLocal == null) return false;
+            if (this.mob.level() instanceof ServerLevel sl && !hasSurvivalPlayerOnShip(sl, this.targetShip, 8.0)) {
+                return false;
+            }
             double distSq = this.targetShip.getWorldBounds().distanceToSqr(this.mob.position());
             return distSq < (this.searchRadius * this.searchRadius);
         }
@@ -366,7 +395,12 @@ public class AttackAndBoardShipGoal extends Goal {
 
         alignLookAndYaw(dx, dz, distHorizontalSq, new Vec3(this.targetBoat.getX(), this.targetBoat.getY(), this.targetBoat.getZ()));
 
-        double reach = (this.mob.getBbWidth() * 0.5) + (this.targetBoat.getBbWidth() * 0.5) + 1.2;
+        boolean isGiantBoss = CerbonsApiBridge.isCerbonsMultipart(this.mob)
+                || SpineSegmentManager.hasSpineSegments(this.mob)
+                || this.mob.isMultipartEntity()
+                || this.mob.getBbWidth() > 2.2f;
+        double reach = (this.mob.getBbWidth() * 0.5) + (this.targetBoat.getBbWidth() * 0.5)
+                + (isGiantBoss ? (3.0 + this.mob.getScale() * 1.5) : 1.2);
         if (distTotalSq <= (reach * reach)) {
             if (this.mob.isInWater()) {
                 this.mob.setDeltaMovement(this.mob.getDeltaMovement().scale(0.8));
@@ -396,18 +430,19 @@ public class AttackAndBoardShipGoal extends Goal {
         float damage = (float) this.mob.getAttributeValue(Attributes.ATTACK_DAMAGE);
         if (damage <= 0.0f) damage = 4.0f;
 
+        List<Entity> passengers = new ArrayList<>(this.targetBoat.getPassengers());
         this.targetBoat.hurt(this.mob.damageSources().mobAttack(this.mob), damage);
 
         // Only hit passengers this mob is actually hostile to: players (when the rule makes it hostile to
         // players) or its current attack target. Villagers, pets and other mobs riding the boat are left alone.
-        for (Entity passenger : this.targetBoat.getPassengers()) {
+        for (Entity passenger : passengers) {
             if (!(passenger instanceof LivingEntity livingPassenger)) continue;
+            if (livingPassenger instanceof Player p && !isSurvivalPlayer(p)) continue;
             boolean isHostileTarget = livingPassenger == this.mob.getTarget()
                     || (this.attackPlayers && livingPassenger instanceof Player);
             if (!isHostileTarget) continue;
 
             livingPassenger.hurt(this.mob.damageSources().mobAttack(this.mob), damage);
-            livingPassenger.knockback(0.4, this.mob.getX() - livingPassenger.getX(), this.mob.getZ() - livingPassenger.getZ());
         }
     }
 
@@ -422,7 +457,7 @@ public class AttackAndBoardShipGoal extends Goal {
         if (this.mob.tickCount % 30 == 0 && this.stage != Stage.CLIMBING_LADDER && this.stage != Stage.ON_DECK) {
             SableShipData.ShipScanResult scan = this.targetShip.getScan(this.mob.level().getGameTime());
             LadderBoardingPoint ladder = null;
-            if (canMobClimbLadders(this.mob)) {
+            if (this.attackPlayers && canMobClimbLadders(this.mob)) {
                 ladder = findClosestBoardingPoint(this.targetShip, scan.ladders);
                 if (ladder == null) {
                     ladder = findClosestBoardingPoint(this.targetShip, scan.lowGunwales);
@@ -431,9 +466,14 @@ public class AttackAndBoardShipGoal extends Goal {
             if (ladder != null) {
                 this.targetLadder = ladder;
                 this.stage = Stage.APPROACH_SHIP_LADDER;
-            } else if (this.targetHullLocal == null) {
-                this.targetHullLocal = findClosestHullBlock(this.targetShip, scan.waterlineHullPerimeter);
-                this.stage = Stage.APPROACH_SHIP_HULL;
+            } else {
+                BlockPos nearestHull = findClosestHullBlock(this.targetShip, scan.waterlineHullPerimeter);
+                if (nearestHull != null) {
+                    this.targetHullLocal = nearestHull;
+                }
+                if (this.stage != Stage.ATTACKING_SHIP_HULL) {
+                    this.stage = Stage.APPROACH_SHIP_HULL;
+                }
             }
         }
 
@@ -506,6 +546,11 @@ public class AttackAndBoardShipGoal extends Goal {
         // 1. Face the ladder rungs
         double dx = bottomWorld.x - this.mob.getX();
         double dz = bottomWorld.z - this.mob.getZ();
+        // Drop back into water if a moving ship sails away so the mob never levitates over open ocean.
+        if (dx * dx + dz * dz > 9.0) {
+            this.stage = Stage.APPROACH_SHIP_LADDER;
+            return;
+        }
         float targetYaw = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0F;
         this.mob.setYRot(targetYaw);
         this.mob.yBodyRot = targetYaw;
@@ -537,6 +582,10 @@ public class AttackAndBoardShipGoal extends Goal {
             double fwdX = stepWorld.x - this.mob.getX();
             double fwdZ = stepWorld.z - this.mob.getZ();
 
+            if (fwdX * fwdX + fwdZ * fwdZ > 16.0) {
+                this.stage = Stage.APPROACH_SHIP_HULL;
+                return;
+            }
             // Smooth step forward onto deck
             this.mob.setDeltaMovement(fwdX * 0.35, 0.18, fwdZ * 0.35);
             this.mob.setPos(this.mob.getX() + fwdX * 0.2, deckWorldY, this.mob.getZ() + fwdZ * 0.2);
@@ -555,30 +604,54 @@ public class AttackAndBoardShipGoal extends Goal {
     private void tickOnDeck() {
         this.onDeckTicks++;
 
-        // If mob fell off into ocean water below ship bounds, reset to re-approach
-        if (this.mob.isInWater() && this.mob.getY() < (this.targetShip.getWorldBounds().minY + 1.2)) {
-            this.stage = Stage.APPROACH_SHIP_LADDER;
+        // If mob fell overboard or is no longer within the ship's bounds, leave ON_DECK and re-approach.
+        AABB shipBounds = this.targetShip.getWorldBounds();
+        boolean outsideHull = shipBounds == null || !shipBounds.inflate(2.5).contains(this.mob.position());
+        boolean inWaterLow = this.mob.isInWater() && (shipBounds == null
+                || !shipBounds.inflate(0.5).contains(this.mob.position())
+                || this.mob.getY() <= this.mob.level().getSeaLevel() + 0.5);
+        if (outsideHull || inWaterLow) {
+            this.stage = (this.attackPlayers && this.targetLadder != null && canMobClimbLadders(this.mob))
+                    ? Stage.APPROACH_SHIP_LADDER : Stage.APPROACH_SHIP_HULL;
             return;
         }
 
-        // Hunt nearby players on or near the vessel (only if the rule makes this mob hostile to players, and
-        // never creative/spectator players, which could not be hurt and would trap the mob in a pointless chase)
+        // Hunt survival players aboard/right beside the ship so boarded mobs don't walk off the deck toward shore players.
         Player nearestPlayer = null;
-        if (this.attackPlayers) {
-            nearestPlayer = this.mob.level().getNearestPlayer(
-                    this.mob.getX(), this.mob.getY(), this.mob.getZ(), 32.0, EntitySelector.NO_CREATIVE_OR_SPECTATOR);
+        if (this.attackPlayers && shipBounds != null) {
+            AABB deckZone = shipBounds.inflate(5.0);
+            double bestDistSq = Double.MAX_VALUE;
+            for (Player p : this.mob.level().players()) {
+                if (isSurvivalPlayer(p) && deckZone.contains(p.position())) {
+                    double dsq = this.mob.distanceToSqr(p);
+                    if (dsq < bestDistSq) {
+                        bestDistSq = dsq;
+                        nearestPlayer = p;
+                    }
+                }
+            }
         }
         if (nearestPlayer != null) {
             this.mob.setTarget(nearestPlayer);
             if (this.mob.tickCount % 10 == 0) {
                 this.mob.getNavigation().moveTo(nearestPlayer, 1.25);
             }
+            // Sable ship decks sit in plot space so vanilla A* navigation often reports no path;
+            // steer directly across the deck when pathfinding stalls.
+            if (this.mob.getNavigation().isDone() || !this.mob.getNavigation().isInProgress()) {
+                this.mob.getMoveControl().setWantedPosition(
+                        nearestPlayer.getX(), nearestPlayer.getY(), nearestPlayer.getZ(), 1.25);
+                this.mob.getLookControl().setLookAt(nearestPlayer, 30.0F, 30.0F);
+            }
 
             // This goal holds MOVE|LOOK at priority 1, so the mob's own (lower priority) melee goal cannot run
             // while we are active. Deliver the melee attack here, otherwise boarded mobs never hurt anyone.
             double reach = this.mob.getBbWidth() * 2.0F;
             double reachSqr = reach * reach + nearestPlayer.getBbWidth();
-            if (this.attackCooldown <= 0 && this.mob.distanceToSqr(nearestPlayer) <= reachSqr) {
+            if (this.attackCooldown <= 0
+                    && this.mob.distanceToSqr(nearestPlayer) <= reachSqr
+                    && Math.abs(this.mob.getY() - nearestPlayer.getY()) <= 2.5
+                    && this.mob.getSensing().hasLineOfSight(nearestPlayer)) {
                 this.attackCooldown = 20;
                 this.mob.swing(InteractionHand.MAIN_HAND);
                 this.mob.doHurtTarget(nearestPlayer);
@@ -588,6 +661,10 @@ public class AttackAndBoardShipGoal extends Goal {
             Vec3 deckCenter = this.targetShip.getDeckCenterWorld();
             if (this.mob.tickCount % 20 == 0) {
                 this.mob.getNavigation().moveTo(deckCenter.x, deckCenter.y, deckCenter.z, 1.1);
+            }
+            if ((this.mob.getNavigation().isDone() || !this.mob.getNavigation().isInProgress())
+                    && this.mob.position().distanceToSqr(deckCenter) > 4.0) {
+                this.mob.getMoveControl().setWantedPosition(deckCenter.x, deckCenter.y, deckCenter.z, 1.1);
             }
         }
     }
@@ -612,8 +689,13 @@ public class AttackAndBoardShipGoal extends Goal {
 
         alignLookAndYaw(dx, dz, distHorizontalSq, hullWorld);
 
-        // Melee reach check scaled with mob bounding box width
-        double reach = (this.mob.getBbWidth() * 0.5) + 1.8;
+        // Melee reach check scaled with mob width; giant multipart sea monsters keep hull standoff so their
+        // elongated head/neck bites the ship without ramming their root collider through the hull.
+        boolean isGiantBoss = CerbonsApiBridge.isCerbonsMultipart(this.mob)
+                || SpineSegmentManager.hasSpineSegments(this.mob)
+                || this.mob.isMultipartEntity()
+                || this.mob.getBbWidth() > 2.2f;
+        double reach = (this.mob.getBbWidth() * 0.5) + (isGiantBoss ? (3.5 + this.mob.getScale() * 2.0) : 1.8);
         double distToHull = this.mob.position().distanceTo(hullWorld);
 
         if (distToHull <= Math.max(reach, 2.5)) {
@@ -667,16 +749,17 @@ public class AttackAndBoardShipGoal extends Goal {
             }
         }
 
-        // Damage any players within close reach of the hull impact (scaled with mob width)
-        double impactRadius = Math.max(2.5, this.mob.getBbWidth() * 0.75);
-        AABB impactZone = new AABB(hitPos.x - impactRadius, hitPos.y - 2.0, hitPos.z - impactRadius,
-                hitPos.x + impactRadius, hitPos.y + 2.5, hitPos.z + impactRadius);
+        // Damage players right at the struck hull edge (tight radius + LOS avoids hitting through enclosed cabins)
+        double impactRadius = Mth.clamp(this.mob.getBbWidth() * 0.5, 2.0, 3.0);
+        AABB impactZone = new AABB(hitPos.x - impactRadius, hitPos.y - 1.5, hitPos.z - impactRadius,
+                hitPos.x + impactRadius, hitPos.y + 2.2, hitPos.z + impactRadius);
         if (this.attackPlayers) {
             List<Player> nearbyPlayers = this.mob.level().getEntitiesOfClass(
                     Player.class, impactZone, EntitySelector.NO_CREATIVE_OR_SPECTATOR);
             for (Player p : nearbyPlayers) {
-                p.hurt(this.mob.damageSources().mobAttack(this.mob), damage);
-                p.knockback(0.35, this.mob.getX() - p.getX(), this.mob.getZ() - p.getZ());
+                if (this.mob.getSensing().hasLineOfSight(p) || p.position().distanceToSqr(hitPos) <= 4.0) {
+                    p.hurt(this.mob.damageSources().mobAttack(this.mob), damage);
+                }
             }
         }
     }
@@ -688,11 +771,16 @@ public class AttackAndBoardShipGoal extends Goal {
     private void alignLookAndYaw(double dx, double dz, double distHorizontalSq, Vec3 targetPos) {
         if (distHorizontalSq > 0.05) {
             float targetYaw = (float) (Math.atan2(dz, dx) * (180.0 / Math.PI)) - 90.0F;
-            this.mob.setYRot(targetYaw);
-            this.mob.yBodyRot = targetYaw;
-            this.mob.yHeadRot = targetYaw;
+            boolean isGiantBoss = CerbonsApiBridge.isCerbonsMultipart(this.mob)
+                    || SpineSegmentManager.hasSpineSegments(this.mob);
+            float maxTurn = isGiantBoss ? 6.0F : 18.0F;
+            float delta = Mth.wrapDegrees(targetYaw - this.mob.getYRot());
+            float nextYaw = this.mob.getYRot() + Mth.clamp(delta, -maxTurn, maxTurn);
+            this.mob.setYRot(nextYaw);
+            this.mob.yBodyRot = nextYaw;
+            this.mob.yHeadRot = nextYaw;
         }
-        this.mob.getLookControl().setLookAt(targetPos.x, targetPos.y, targetPos.z, 30.0F, 30.0F);
+        this.mob.getLookControl().setLookAt(targetPos.x, targetPos.y, targetPos.z, 15.0F, 15.0F);
     }
 
     private void applyAquaticSwimVelocity(double dx, double dy, double dz, double distTotalSq, double clampMaxY) {
@@ -708,14 +796,17 @@ public class AttackAndBoardShipGoal extends Goal {
             double speedAttr = this.mob.getAttribute(Attributes.MOVEMENT_SPEED) != null
                     ? this.mob.getAttributeValue(Attributes.MOVEMENT_SPEED)
                     : 0.25;
-            double swimSpeed = Math.max(speedAttr * 1.6, 0.38);
+            boolean isGiantBoss = CerbonsApiBridge.isCerbonsMultipart(this.mob)
+                    || SpineSegmentManager.hasSpineSegments(this.mob);
+            // Hard-cap swim speed so fast aquatic bosses (e.g. Leviathan with 1.3x speed) never rocket/teleport across water.
+            double maxSwim = isGiantBoss ? 0.60 : 0.80;
+            double swimSpeed = Mth.clamp(speedAttr * (isGiantBoss ? 1.15 : 1.45), 0.28, maxSwim);
 
             double dist = Math.sqrt(distTotalSq);
             double dirX = dx / dist;
             double dirY = dy / dist;
             double dirZ = dz / dist;
 
-            // Clamp upward swim velocity near waterline to prevent dolphin-hopping above water
             if (this.mob.getY() >= clampMaxY && dirY > 0) {
                 dirY = 0.0;
             }
@@ -725,20 +816,23 @@ public class AttackAndBoardShipGoal extends Goal {
             double targetVy = dirY * swimSpeed;
             double targetVz = dirZ * swimSpeed;
 
-            // When mob is at/above waterline and descending, do NOT lerp targetVy=0 which halts gravity
-            double newVy;
-            if (this.mob.getY() >= clampMaxY && currentMotion.y <= 0) {
-                newVy = currentMotion.y; // Preserve natural downward gravity in wave zones
-            } else {
-                newVy = currentMotion.y + (targetVy - currentMotion.y) * 0.35;
+            double newVx = currentMotion.x + (targetVx - currentMotion.x) * 0.25;
+            double newVz = currentMotion.z + (targetVz - currentMotion.z) * 0.25;
+            double horizLen = Math.sqrt(newVx * newVx + newVz * newVz);
+            if (horizLen > maxSwim && horizLen > 1.0e-4) {
+                double scale = maxSwim / horizLen;
+                newVx *= scale;
+                newVz *= scale;
             }
 
-            // Smooth velocity integration
-            this.mob.setDeltaMovement(
-                    currentMotion.x + (targetVx - currentMotion.x) * 0.35,
-                    newVy,
-                    currentMotion.z + (targetVz - currentMotion.z) * 0.35
-            );
+            double newVy;
+            if (this.mob.getY() >= clampMaxY && currentMotion.y <= 0) {
+                newVy = currentMotion.y;
+            } else {
+                newVy = Mth.clamp(currentMotion.y + (targetVy - currentMotion.y) * 0.25, -0.5, 0.35);
+            }
+
+            this.mob.setDeltaMovement(newVx, newVy, newVz);
         }
     }
 

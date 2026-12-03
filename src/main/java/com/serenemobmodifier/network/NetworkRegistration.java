@@ -2,7 +2,12 @@ package com.serenemobmodifier.network;
 
 import com.serenemobmodifier.SereneMobModifier;
 import com.serenemobmodifier.config.MobModifierConfig;
+import com.serenemobmodifier.logic.BossSpawnCapSavedData;
 import com.serenemobmodifier.logic.MobModifierApplier;
+import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
+import net.minecraft.core.registries.BuiltInRegistries;
+import net.minecraft.resources.ResourceLocation;
+import net.minecraft.world.entity.EntityType;
 import net.minecraft.network.chat.Component;
 import net.minecraft.server.level.ServerPlayer;
 import net.minecraft.world.entity.Entity;
@@ -22,6 +27,9 @@ import net.neoforged.neoforge.network.registration.PayloadRegistrar;
 import net.neoforged.neoforge.network.handling.IPayloadContext;
 
 import java.util.ArrayList;
+import java.util.Map;
+import java.util.UUID;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.List;
 
 /**
@@ -31,7 +39,13 @@ import java.util.List;
 @EventBusSubscriber(modid = SereneMobModifier.MOD_ID, bus = EventBusSubscriber.Bus.MOD)
 public final class NetworkRegistration {
 
+    private static final Map<UUID, Long> LAST_MELEE_PACKET_TICK = new ConcurrentHashMap<>();
+
     private NetworkRegistration() {}
+
+    public static void clearCaches() {
+        LAST_MELEE_PACKET_TICK.clear();
+    }
 
     @SubscribeEvent
     public static void onRegisterPayloadHandlers(RegisterPayloadHandlersEvent event) {
@@ -97,7 +111,7 @@ public final class NetworkRegistration {
                     && serverPlayer.getServer().isSingleplayerOwner(serverPlayer.getGameProfile());
             if (!isWorldOwner && !serverPlayer.hasPermissions(2)) {
                 serverPlayer.sendSystemMessage(
-                        Component.literal("§c[SereneMobModifier] You do not have permission to modify mob rules.")
+                        Component.literal("\u00A7c[SereneMobModifier] You do not have permission to modify mob rules.")
                 );
                 SereneMobModifier.LOGGER.warn("[SereneMobModifier] Player {} tried to modify rules without OP.",
                         serverPlayer.getName().getString());
@@ -110,7 +124,7 @@ public final class NetworkRegistration {
                 SereneMobModifier.LOGGER.warn("[SereneMobModifier] Rejected rule from {} ({}): {}",
                         serverPlayer.getName().getString(), problem, ruleString);
                 serverPlayer.sendSystemMessage(
-                        Component.literal("§c[SereneMobModifier] Rule rejected: " + problem)
+                        Component.literal("\u00A7c[SereneMobModifier] Rule rejected: " + problem)
                 );
                 return;
             }
@@ -121,23 +135,34 @@ public final class NetworkRegistration {
             // Commit to in-memory config and save to disk
             MobModifierConfig.updateRule(entityId, ruleString);
             MobModifierConfig.saveToDisk();
+            MobModifierApplier.invalidateRuleCache();
+            BossSpawnCapSavedData.invalidateRuleCache();
 
             // Keep every client's GUI in step with the server's rules
             syncRulesToAll();
 
-            // Live-refresh matching loaded entities across all levels
+            // Live-refresh only loaded entities matching the updated rule ID or namespace wildcard
+            boolean isWildcard = entityId.endsWith(":*");
+            String targetNs = isWildcard ? entityId.substring(0, entityId.length() - 2) : null;
             if (serverPlayer.getServer() != null) {
                 for (net.minecraft.server.level.ServerLevel level : serverPlayer.getServer().getAllLevels()) {
                     for (Entity entity : level.getAllEntities()) {
-                        if (entity instanceof LivingEntity living && living.isAlive()) {
-                            MobModifierApplier.refreshEntity(living);
+                        if (entity instanceof LivingEntity living && living.isAlive()
+                                && !(living instanceof Player) && living.getType() != EntityType.ARMOR_STAND) {
+                            ResourceLocation key = BuiltInRegistries.ENTITY_TYPE.getKey(living.getType());
+                            boolean matches = isWildcard
+                                    ? key.getNamespace().equalsIgnoreCase(targetNs)
+                                    : key.toString().equalsIgnoreCase(entityId);
+                            if (matches) {
+                                MobModifierApplier.refreshEntity(living);
+                            }
                         }
                     }
                 }
             }
 
             serverPlayer.sendSystemMessage(
-                    Component.literal("§a[SereneMobModifier] Rule updated and applied for: " + entityId)
+                    Component.literal("\u00A7a[SereneMobModifier] Rule updated and applied for: " + entityId)
             );
             SereneMobModifier.LOGGER.info("[SereneMobModifier] Rule updated by {}: {}",
                     serverPlayer.getName().getString(), ruleString);
@@ -151,10 +176,21 @@ public final class NetworkRegistration {
         context.enqueueWork(() -> {
             if (!(context.player() instanceof ServerPlayer player)) return;
             if (player.isSpectator() || !player.isAlive()) return;
+
+            long now = player.level().getGameTime();
+            Long prevTick = LAST_MELEE_PACKET_TICK.get(player.getUUID());
+            if (prevTick != null && now >= prevTick && (now - prevTick) < 3L) {
+                return; // Rate limit: at most 1 outer-segment swing every 3 ticks
+            }
+            LAST_MELEE_PACKET_TICK.put(player.getUUID(), now);
+            if (LAST_MELEE_PACKET_TICK.size() > 128) {
+                LAST_MELEE_PACKET_TICK.entrySet().removeIf(e -> now < e.getValue() || (now - e.getValue()) > 400L);
+            }
+
             Entity entity = player.level().getEntity(payload.targetEntityId());
             if (!(entity instanceof LivingEntity target) || target == player || target instanceof Player
                     || !target.isAlive() || target.isRemoved()) return;
-            if (!MobModifierApplier.isScaledOrMultipart(target)) return;
+            if (!MobModifierApplier.isTrueMultipart(target)) return;
 
             double reach = player.getAttributeValue(Attributes.ENTITY_INTERACTION_RANGE);
             reach = Math.max(reach, 3.0) + 3.0; // Generous reach tolerance for large multi-part hitboxes
@@ -169,24 +205,36 @@ public final class NetworkRegistration {
             }
 
             List<AABB> segments = MobModifierApplier.getActiveHitboxSegments(target);
-            boolean inReach = false;
+            AABB hitSegment = null;
+            double closestDistSq = Double.MAX_VALUE;
             for (AABB seg : segments) {
-                if (seg.inflate(0.5).clip(eyePos, reachEnd).isPresent()) {
-                    inReach = true;
-                    break;
+                var clip = seg.inflate(0.5).clip(eyePos, reachEnd);
+                if (clip.isPresent()) {
+                    double d = eyePos.distanceToSqr(clip.get());
+                    if (d < closestDistSq) {
+                        closestDistSq = d;
+                        hitSegment = seg;
+                    }
                 }
             }
 
-            if (!inReach) return;
+            if (hitSegment == null) return;
+
+            if (CerbonsApiBridge.isCerbonsMultipart(target)) {
+                CerbonsApiBridge.checkRaycastHit(target, eyePos, reachEnd);
+            }
 
             AABB originalBb = target.getBoundingBox();
             Vec3 prePos = target.position();
             try {
-                // Temporarily expand bounding box so vanilla server reach validation in handleInteract/attack passes
-                target.setBoundingBox(target.getBoundingBox().inflate(reach + 2.0));
+                // Temporarily set bounding box to the struck segment so Sweeping Edge stays localized to the hit point.
+                target.setBoundingBox(hitSegment);
                 player.attack(target);
             } finally {
-                if (target.position().distanceToSqr(prePos) < 1e-4) {
+                if (CerbonsApiBridge.isCerbonsMultipart(target)) {
+                    target.setBoundingBox(originalBb);
+                    CerbonsApiBridge.scaleEntityBounds(target, target.getScale());
+                } else if (target.position().distanceToSqr(prePos) < 1e-4) {
                     target.setBoundingBox(originalBb);
                 } else {
                     target.refreshDimensions();

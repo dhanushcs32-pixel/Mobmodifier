@@ -28,6 +28,7 @@ import java.util.concurrent.ConcurrentHashMap;
 public class HitboxParticleOutliner {
 
     private static final Map<UUID, Integer> OUTLINE_TICKS = new ConcurrentHashMap<>();
+    private static final int MAX_PARTICLES_PER_TICK = 320;
 
     // 12 edges connecting 8 binary-indexed corners
     private static final int[][] EDGES = {
@@ -42,6 +43,12 @@ public class HitboxParticleOutliner {
     public static void startOutline(Entity entity, int ticks) {
         if (entity != null) {
             OUTLINE_TICKS.put(entity.getUUID(), ticks);
+        }
+    }
+
+    public static void stopOutline(UUID uuid) {
+        if (uuid != null) {
+            OUTLINE_TICKS.remove(uuid);
         }
     }
 
@@ -70,100 +77,101 @@ public class HitboxParticleOutliner {
 
         OUTLINE_TICKS.put(living.getUUID(), ticksLeft - 1);
 
-        // Render every 2 ticks to give a crisp, continuous wireframe without particle lag
-        if (ticksLeft % 2 == 0) {
-            // Case 1: CerbonsAPI Multipart Entities (Leviathan, Kraken, Abaia, etc.)
+        // Render every 4 ticks with a per-tick particle budget to avoid client packet-flood kicks on giant bosses.
+        if (ticksLeft % 4 == 0) {
+            int[] budget = new int[]{MAX_PARTICLES_PER_TICK};
             if (CerbonsApiBridge.isCerbonsMultipart(living)) {
                 List<CerbonsApiBridge.CerbonsSegment> segments = CerbonsApiBridge.getSegments(living);
                 if (!segments.isEmpty()) {
                     for (CerbonsApiBridge.CerbonsSegment seg : segments) {
+                        if (budget[0] <= 0) break;
                         ParticleOptions particle = seg.isHead() ? ParticleTypes.END_ROD : ParticleTypes.FLAME;
-                        renderOrientedBoxOutline(serverLevel, seg.corners(), particle, 0.4);
+                        renderOrientedBoxOutline(serverLevel, seg.corners(), particle, 0.85, budget);
                     }
                     return;
                 }
             }
 
-            // Case 2: Serene IK Spine Segments (elongated sea monsters, serpents, leviathans)
             List<SereneBodyPartEntity> spineSegs = SpineSegmentManager.getSegments(living);
             if (!spineSegs.isEmpty()) {
                 for (SereneBodyPartEntity seg : spineSegs) {
+                    if (budget[0] <= 0) break;
                     if (seg != null) {
                         ParticleOptions particle = seg.isHead ? ParticleTypes.END_ROD : ParticleTypes.FLAME;
-                        renderBoxOutline(serverLevel, seg.getBoundingBox(), particle, 0.4);
+                        renderBoxOutline(serverLevel, seg.getBoundingBox(), particle, 0.85, budget);
                     }
                 }
                 return;
             }
 
-            // Case 3: Standard LivingEntity and Multi-Part entities
-            // Render parent bounding box with glowing END_ROD particles
-            renderBoxOutline(serverLevel, living.getBoundingBox(), ParticleTypes.END_ROD, 0.4);
+            renderBoxOutline(serverLevel, living.getBoundingBox(), ParticleTypes.END_ROD, 0.6, budget);
 
-            // Render all discovered sub-hitboxes with FLAME particles to distinguish body from parts
             List<Entity> subParts = MobModifierApplier.getAllSubParts(living);
             for (Entity part : subParts) {
+                if (budget[0] <= 0) break;
                 if (part != null && part != living) {
-                    renderBoxOutline(serverLevel, part.getBoundingBox(), ParticleTypes.FLAME, 0.4);
+                    renderBoxOutline(serverLevel, part.getBoundingBox(), ParticleTypes.FLAME, 0.6, budget);
                 }
             }
         }
     }
 
     public static void renderOrientedBoxOutline(ServerLevel level, Vec3[] corners, ParticleOptions particle, double step) {
+        renderOrientedBoxOutline(level, corners, particle, step, new int[]{MAX_PARTICLES_PER_TICK});
+    }
+
+    private static void renderOrientedBoxOutline(ServerLevel level, Vec3[] corners, ParticleOptions particle, double step, int[] budget) {
         if (corners == null || corners.length < 8) return;
         for (int[] edge : EDGES) {
+            if (budget[0] <= 0) return;
             Vec3 p1 = corners[edge[0]];
             Vec3 p2 = corners[edge[1]];
-            renderLine(level, p1.x, p2.x, p1.y, p2.y, p1.z, p2.z, step, particle);
+            renderLine(level, p1.x, p2.x, p1.y, p2.y, p1.z, p2.z, step, particle, budget);
         }
     }
 
     public static void renderBoxOutline(ServerLevel level, AABB box, ParticleOptions particle, double step) {
-        double minX = box.minX;
-        double minY = box.minY;
-        double minZ = box.minZ;
-        double maxX = box.maxX;
-        double maxY = box.maxY;
-        double maxZ = box.maxZ;
-
-        // 4 edges parallel to X axis
-        renderLine(level, minX, maxX, minY, minY, minZ, minZ, step, particle);
-        renderLine(level, minX, maxX, maxY, maxY, minZ, minZ, step, particle);
-        renderLine(level, minX, maxX, minY, minY, maxZ, maxZ, step, particle);
-        renderLine(level, minX, maxX, maxY, maxY, maxZ, maxZ, step, particle);
-
-        // 4 edges parallel to Y axis
-        renderLine(level, minX, minX, minY, maxY, minZ, minZ, step, particle);
-        renderLine(level, maxX, maxX, minY, maxY, minZ, minZ, step, particle);
-        renderLine(level, minX, minX, minY, maxY, maxZ, maxZ, step, particle);
-        renderLine(level, maxX, maxX, minY, maxY, maxZ, maxZ, step, particle);
-
-        // 4 edges parallel to Z axis
-        renderLine(level, minX, minX, minY, minY, minZ, maxZ, step, particle);
-        renderLine(level, maxX, maxX, minY, minY, minZ, maxZ, step, particle);
-        renderLine(level, minX, minX, maxY, maxY, minZ, maxZ, step, particle);
-        renderLine(level, maxX, maxX, maxY, maxY, minZ, maxZ, step, particle);
+        renderBoxOutline(level, box, particle, step, new int[]{MAX_PARTICLES_PER_TICK});
     }
 
-    private static void renderLine(ServerLevel level, double x1, double x2, double y1, double y2, double z1, double z2, double step, ParticleOptions particle) {
-        double dx = x2 - x1;
-        double dy = y2 - y1;
-        double dz = z2 - z1;
+    private static void renderBoxOutline(ServerLevel level, AABB box, ParticleOptions particle, double step, int[] budget) {
+        double minX = box.minX, minY = box.minY, minZ = box.minZ;
+        double maxX = box.maxX, maxY = box.maxY, maxZ = box.maxZ;
+
+        renderLine(level, minX, maxX, minY, minY, minZ, minZ, step, particle, budget);
+        renderLine(level, minX, maxX, maxY, maxY, minZ, minZ, step, particle, budget);
+        renderLine(level, minX, maxX, minY, minY, maxZ, maxZ, step, particle, budget);
+        renderLine(level, minX, maxX, maxY, maxY, maxZ, maxZ, step, particle, budget);
+
+        renderLine(level, minX, minX, minY, maxY, minZ, minZ, step, particle, budget);
+        renderLine(level, maxX, maxX, minY, maxY, minZ, minZ, step, particle, budget);
+        renderLine(level, minX, minX, minY, maxY, maxZ, maxZ, step, particle, budget);
+        renderLine(level, maxX, maxX, minY, maxY, maxZ, maxZ, step, particle, budget);
+
+        renderLine(level, minX, minX, minY, minY, minZ, maxZ, step, particle, budget);
+        renderLine(level, maxX, maxX, minY, minY, minZ, maxZ, step, particle, budget);
+        renderLine(level, minX, minX, maxY, maxY, minZ, maxZ, step, particle, budget);
+        renderLine(level, maxX, maxX, maxY, maxY, minZ, maxZ, step, particle, budget);
+    }
+
+    private static void renderLine(ServerLevel level, double x1, double x2, double y1, double y2, double z1, double z2,
+                                   double step, ParticleOptions particle, int[] budget) {
+        if (budget[0] <= 0) return;
+        double dx = x2 - x1, dy = y2 - y1, dz = z2 - z1;
         double dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
 
         if (dist <= 0.001) {
+            budget[0]--;
             spawnParticle(level, particle, x1, y1, z1);
             return;
         }
 
-        int steps = Math.max(1, (int) Math.ceil(dist / step));
-        for (int i = 0; i <= steps; i++) {
+        double effStep = Math.max(step, dist / 5.0);
+        int steps = Math.min(5, Math.max(1, (int) Math.ceil(dist / effStep)));
+        for (int i = 0; i <= steps && budget[0] > 0; i++) {
             double fraction = (double) i / steps;
-            double px = x1 + dx * fraction;
-            double py = y1 + dy * fraction;
-            double pz = z1 + dz * fraction;
-            spawnParticle(level, particle, px, py, pz);
+            budget[0]--;
+            spawnParticle(level, particle, x1 + dx * fraction, y1 + dy * fraction, z1 + dz * fraction);
         }
     }
 

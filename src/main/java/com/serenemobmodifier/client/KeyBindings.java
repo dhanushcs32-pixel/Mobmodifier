@@ -70,6 +70,11 @@ public final class KeyBindings {
         @SubscribeEvent
         public static void onLoggingOut(ClientPlayerNetworkEvent.LoggingOut event) {
             ClientRuleCache.clear();
+            SpineSegmentManager.clearCaches();
+            if (Minecraft.getInstance().getSingleplayerServer() == null) {
+                MobModifierApplier.clearCaches();
+                CerbonsApiBridge.clearCaches();
+            }
         }
 
         @SubscribeEvent
@@ -91,6 +96,8 @@ public final class KeyBindings {
          */
         @SubscribeEvent
         public static void onLeftClickEmpty(PlayerInteractEvent.LeftClickEmpty event) {
+            if (!event.getLevel().isClientSide())
+                return;
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null || mc.player.isSpectator())
                 return;
@@ -109,7 +116,7 @@ public final class KeyBindings {
          */
         @SubscribeEvent
         public static void onLeftClickBlock(PlayerInteractEvent.LeftClickBlock event) {
-            if (event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START)
+            if (!event.getLevel().isClientSide() || event.getAction() != PlayerInteractEvent.LeftClickBlock.Action.START)
                 return;
             Minecraft mc = Minecraft.getInstance();
             if (mc.player == null || mc.level == null || mc.player.isSpectator())
@@ -124,6 +131,8 @@ public final class KeyBindings {
             LivingEntity bestTarget = findAimedMultipartTarget(mc, blockDistSq);
             if (bestTarget != null) {
                 PacketDistributor.sendToServer(new MeleeAttackSegmentPayload(bestTarget.getId()));
+                mc.player.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
+                mc.player.resetAttackStrengthTicker();
                 event.setCanceled(true);
             }
         }
@@ -144,13 +153,14 @@ public final class KeyBindings {
             for (LivingEntity tracked : MobModifierApplier.getTrackedScaledEntities()) {
                 if (tracked != null && tracked != mc.player && tracked.isAlive() && !tracked.isRemoved()
                         && tracked.level() == mc.level
+                        && MobModifierApplier.isTrueMultipart(tracked)
                         && tracked.position().distanceToSqr(eyePos) <= 64.0 * 64.0) {
                     candidates.add(tracked);
                 }
             }
             AABB searchBox = mc.player.getBoundingBox().expandTowards(viewVec.scale(reach)).inflate(6.0);
             for (LivingEntity nearby : mc.level.getEntitiesOfClass(LivingEntity.class, searchBox,
-                    e -> e != mc.player && e.isAlive() && MobModifierApplier.isScaledOrMultipart(e))) {
+                    e -> e != mc.player && e.isAlive() && MobModifierApplier.isTrueMultipart(e))) {
                 if (!candidates.contains(nearby)) {
                     candidates.add(nearby);
                 }

@@ -179,6 +179,11 @@ public class SableBridge {
         SHIP_CACHE.clear();
     }
 
+    public static void unloadLevel(ServerLevel level) {
+        if (level == null) return;
+        SHIP_CACHE.values().removeIf(d -> d.getSubLevelWorld() == level || isSubLevelRemoved(d.subLevel()));
+    }
+
     public static List<SableShipData> findNearbyShips(ServerLevel level, Vec3 center, double searchRadius) {
         if (!SABLE_LOADED || mGetContainer == null || level == null) {
             return Collections.emptyList();

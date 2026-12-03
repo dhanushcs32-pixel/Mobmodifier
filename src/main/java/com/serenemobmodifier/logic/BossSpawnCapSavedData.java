@@ -35,6 +35,13 @@ public class BossSpawnCapSavedData extends SavedData {
     public record SpawnCapRule(String pattern, int maxCount, double radius, double minDistance) {}
 
     private static final Map<ServerLevel, BossSpawnCapSavedData> LEVEL_CACHE = new ConcurrentHashMap<>();
+    private static volatile List<String> cachedRawSpawnCaps = null;
+    private static volatile List<SpawnCapRule> cachedParsedSpawnCaps = Collections.emptyList();
+
+    public static void invalidateRuleCache() {
+        cachedRawSpawnCaps = null;
+        cachedParsedSpawnCaps = Collections.emptyList();
+    }
 
     private final Map<String, Set<UUID>> trackedByPattern = new HashMap<>();
 
@@ -74,8 +81,10 @@ public class BossSpawnCapSavedData extends SavedData {
         if (minDist <= 0.0) return false;
         if ((x * x + z * z) >= (minDist * minDist)) return false;
 
-        Boolean ruleHostile = MobModifierApplier.getRuleHostileFlag(entityId);
-        if (ruleHostile != null) return ruleHostile;
+        if (!MobModifierConfig.SPEC.isLoaded() || MobModifierConfig.GLOBAL_ENABLE.get()) {
+            Boolean ruleHostile = MobModifierApplier.getRuleHostileFlag(entityId);
+            if (ruleHostile != null) return ruleHostile;
+        }
         return (type != null && type.getCategory() == MobCategory.MONSTER) || (mobOrNull instanceof Enemy);
     }
 
@@ -111,46 +120,76 @@ public class BossSpawnCapSavedData extends SavedData {
         return tag;
     }
 
-    public static List<SpawnCapRule> getMatchingRules(String entityId) {
-        if (entityId == null || entityId.isEmpty()) return Collections.emptyList();
+    private static List<SpawnCapRule> getParsedRules() {
         if (!MobModifierConfig.SPEC.isLoaded()) return Collections.emptyList();
         List<? extends String> raw = MobModifierConfig.SPAWN_CAPS.get();
         if (raw == null || raw.isEmpty()) return Collections.emptyList();
 
-        List<SpawnCapRule> matched = new ArrayList<>();
+        List<String> snapshot = cachedRawSpawnCaps;
+        if (snapshot != null && snapshot.equals(raw)) {
+            return cachedParsedSpawnCaps;
+        }
+
+        List<String> copy = new ArrayList<>(raw.size());
+        List<SpawnCapRule> parsed = new ArrayList<>(raw.size());
         for (String entry : raw) {
+            copy.add(entry);
             String[] t = entry.split("\\|");
             if (t.length < 3) continue;
             String pattern = t[0].trim().toLowerCase(Locale.ROOT);
-            if (!matchesGlob(entityId.toLowerCase(Locale.ROOT), pattern)) continue;
+            if (pattern.startsWith("mythsofthesea:")) {
+                pattern = "myths_of_the_sea:" + pattern.substring("mythsofthesea:".length());
+            }
             try {
                 int maxCount = Math.max(0, Integer.parseInt(t[1].trim()));
                 double radius = Math.max(0.0, Double.parseDouble(t[2].trim()));
                 double minDist = t.length >= 4 ? Math.max(0.0, Double.parseDouble(t[3].trim())) : 0.0;
-                matched.add(new SpawnCapRule(pattern, maxCount, radius, minDist));
+                parsed.add(new SpawnCapRule(pattern, maxCount, radius, minDist));
             } catch (NumberFormatException ignored) {}
         }
-        return matched;
+        List<SpawnCapRule> immutable = List.copyOf(parsed);
+        cachedParsedSpawnCaps = immutable;
+        cachedRawSpawnCaps = List.copyOf(copy);
+        return immutable;
+    }
+
+    public static List<SpawnCapRule> getMatchingRules(String entityId) {
+        if (entityId == null || entityId.isEmpty()) return Collections.emptyList();
+        List<SpawnCapRule> all = getParsedRules();
+        if (all.isEmpty()) return Collections.emptyList();
+
+        String lowerId = entityId.toLowerCase(Locale.ROOT);
+        List<SpawnCapRule> matched = null;
+        for (SpawnCapRule rule : all) {
+            if (matchesGlob(lowerId, rule.pattern())) {
+                if (matched == null) matched = new ArrayList<>(2);
+                matched.add(rule);
+            }
+        }
+        return matched != null ? matched : Collections.emptyList();
     }
 
     public static boolean isBlocked(ServerLevel level, String entityId, double x, double z) {
         List<SpawnCapRule> rules = getMatchingRules(entityId);
         if (rules.isEmpty()) return false;
 
+        double distSq = x * x + z * z;
+        for (SpawnCapRule rule : rules) {
+            if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
+                return true;
+            }
+            if (distSq <= rule.radius() * rule.radius() && rule.maxCount() == 0) {
+                return true;
+            }
+        }
+
         BossSpawnCapSavedData data = get(level);
         if (data == null) return false;
-        double distSq = x * x + z * z;
         synchronized (data) {
             for (SpawnCapRule rule : rules) {
-                if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
-                    return true;
-                }
                 if (distSq <= rule.radius() * rule.radius()) {
                     Set<UUID> existing = data.trackedByPattern.get(rule.pattern());
                     if (existing != null && existing.size() >= rule.maxCount()) {
-                        return true;
-                    }
-                    if (rule.maxCount() == 0) {
                         return true;
                     }
                 }
@@ -163,9 +202,18 @@ public class BossSpawnCapSavedData extends SavedData {
         List<SpawnCapRule> rules = getMatchingRules(entityId);
         if (rules.isEmpty()) return true;
 
+        double distSq = x * x + z * z;
+        for (SpawnCapRule rule : rules) {
+            if (rule.minDistance() > 0.0 && distSq < rule.minDistance() * rule.minDistance()) {
+                return false;
+            }
+            if (distSq <= rule.radius() * rule.radius() && rule.maxCount() == 0) {
+                return false;
+            }
+        }
+
         BossSpawnCapSavedData data = get(level);
         if (data == null) return true;
-        double distSq = x * x + z * z;
 
         synchronized (data) {
             for (SpawnCapRule rule : rules) {
@@ -238,6 +286,28 @@ public class BossSpawnCapSavedData extends SavedData {
                 SereneMobModifier.LOGGER.info("[SereneMobModifier] Released regional boss spawn slot for {} [UUID: {}]", entityId, uuid);
             }
         }
+    }
+
+    public static List<String> describeCaps(ServerLevel level) {
+        List<SpawnCapRule> rules = getParsedRules();
+        List<String> lines = new ArrayList<>();
+        if (rules.isEmpty()) {
+            lines.add("No spawnCap rules configured.");
+            return lines;
+        }
+        BossSpawnCapSavedData data = get(level);
+        for (SpawnCapRule rule : rules) {
+            int tracked = 0;
+            if (data != null) {
+                synchronized (data) {
+                    Set<UUID> set = data.trackedByPattern.get(rule.pattern());
+                    tracked = set == null ? 0 : set.size();
+                }
+            }
+            lines.add(String.format(Locale.ROOT, "%s -> %d/%d tracked (radius %.0f, minDist %.0f)",
+                    rule.pattern(), tracked, rule.maxCount(), rule.radius(), rule.minDistance()));
+        }
+        return lines;
     }
 
     /** Simple '*' glob matcher (case-insensitive inputs expected). */

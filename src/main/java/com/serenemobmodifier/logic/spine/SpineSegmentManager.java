@@ -31,6 +31,16 @@ public class SpineSegmentManager {
 
     private static final Map<LivingEntity, SereneBodyPartEntity[]> SPINE_PARTS = Collections.synchronizedMap(new WeakHashMap<>());
 
+    public static void clearCaches() {
+        SPINE_PARTS.clear();
+    }
+
+    public static void remove(LivingEntity living) {
+        if (living != null) {
+            SPINE_PARTS.remove(living);
+        }
+    }
+
     public record SpineProfile(
             float forwardLength,
             float rearLength,
@@ -48,7 +58,8 @@ public class SpineSegmentManager {
         if (CerbonsApiBridge.hasLiveParts(living)) {
             return false;
         }
-        if (living.getBoundingBox() != null && living.getBoundingBox().getClass().getSimpleName().contains("CompoundOrientedBox")) {
+        var bb = living.getBoundingBox();
+        if (bb != null && bb.getClass() != net.minecraft.world.phys.AABB.class && bb.getClass().getSimpleName().contains("CompoundOrientedBox")) {
             return false;
         }
 
@@ -264,7 +275,7 @@ public class SpineSegmentManager {
             Vec3 diff = new Vec3(curPos.x - prevPos.x, 0, curPos.z - prevPos.z);
             double dist = diff.length();
 
-            if (dist < 0.01) {
+            if (dist < 0.01 || dist > rearTargetSpacing * 4.0) {
                 // Initial placement or zero distance
                 curPos = prevPos.add(backDir.scale(rearTargetSpacing));
             } else {

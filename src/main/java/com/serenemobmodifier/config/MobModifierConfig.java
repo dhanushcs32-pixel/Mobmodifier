@@ -42,13 +42,13 @@ public class MobModifierConfig {
                 .comment("Entity modification rules formatted as:",
                         "entity_id|scale_multiplier|health_multiplier|damage_multiplier|speed_multiplier|follow_range|make_hostile_to_players|target_boats",
                         "When target_boats is true, mobs hunt vanilla boats and intercept, ladder-board, or ram assembled Sable / Serene Sailing ships.",
-                        "Wildcards like 'mythsofthesea:*' are supported.")
+                        "Wildcards like 'myths_of_the_sea:*' are supported.")
                 .defineListAllowEmpty(
                         "rules",
                         List.of(
                                 "minecraft:drowned|1.4|2.0|1.5|1.2|32.0|true|true",
                                 "minecraft:guardian|1.8|3.0|2.0|1.1|40.0|true|true",
-                                "mythsofthesea:*|2.0|4.0|2.5|1.3|64.0|true|true"
+                                "myths_of_the_sea:*|2.0|4.0|2.5|1.3|64.0|true|true"
                         ),
                         obj -> obj instanceof String str && str.contains("|")
                 );
@@ -57,12 +57,12 @@ public class MobModifierConfig {
                 .comment("Regional natural spawn caps formatted as:",
                         "entity_pattern|max_count|radius_from_origin[|min_distance_from_origin]",
                         "Limits natural & chunk-generation spawns within radius_from_origin of (0, 0).",
-                        "Wildcards like 'mythsofthesea:*leviathan*' are supported. Spawn eggs and /summon are unaffected.")
+                        "Wildcards like 'myths_of_the_sea:*leviathan*' are supported. Spawn eggs and /summon are unaffected.")
                 .defineListAllowEmpty(
                         "spawnCaps",
                         List.of(
-                                "mythsofthesea:*leviathan*|2|100000|5000",
-                                "mythsofthesea:*kraken*|2|100000|5000"
+                                "myths_of_the_sea:*leviathan*|2|100000|5000",
+                                "myths_of_the_sea:*kraken*|2|100000|5000"
                         ),
                         obj -> obj instanceof String str && str.contains("|")
                 );
@@ -167,8 +167,10 @@ public class MobModifierConfig {
         for (String rule : existing) {
             String ruleId = rule.split("\\|")[0].trim();
             if (ruleId.equalsIgnoreCase(entityId)) {
-                updated.add(ruleString);
-                replaced = true;
+                if (!replaced) {
+                    updated.add(ruleString);
+                    replaced = true;
+                }
             } else {
                 updated.add(rule);
             }

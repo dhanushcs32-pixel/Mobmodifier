@@ -23,7 +23,7 @@ public record SyncMobRulesPayload(List<String> rules) implements CustomPacketPay
 
     public static final StreamCodec<ByteBuf, SyncMobRulesPayload> STREAM_CODEC =
             StreamCodec.composite(
-                    ByteBufCodecs.STRING_UTF8.apply(ByteBufCodecs.list()), SyncMobRulesPayload::rules,
+                    ByteBufCodecs.stringUtf8(512).apply(ByteBufCodecs.list(4096)), SyncMobRulesPayload::rules,
                     SyncMobRulesPayload::new
             );
 

@@ -32,6 +32,9 @@ import net.minecraft.world.phys.AABB;
 import net.neoforged.neoforge.entity.PartEntity;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Type;
+import java.lang.reflect.WildcardType;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -47,8 +50,37 @@ public class MobModifierApplier {
     private static final Set<LivingEntity> TRACKED_SCALED_ENTITIES =
             Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
 
+    private static final Set<LivingEntity> HITBOX_MODIFIED_ENTITIES =
+            Collections.synchronizedSet(Collections.newSetFromMap(new WeakHashMap<>()));
+
+    private record HostileRuleCache(List<String> rules, ConcurrentHashMap<String, java.util.Optional<Boolean>> map) {}
+    private static volatile HostileRuleCache hostileRuleCache = null;
+
+    public static void invalidateRuleCache() {
+        hostileRuleCache = null;
+        REPORTED_BAD_RULES.clear();
+    }
+
+    public static void clearCaches() {
+        TRACKED_SCALED_ENTITIES.clear();
+        HITBOX_MODIFIED_ENTITIES.clear();
+        PART_TRACKING.clear();
+        invalidateRuleCache();
+    }
+
+    public static boolean hasTrackedScaledEntities() {
+        return !TRACKED_SCALED_ENTITIES.isEmpty();
+    }
+
+    public static void untrackEntity(LivingEntity entity) {
+        if (entity != null) {
+            TRACKED_SCALED_ENTITIES.remove(entity);
+            HITBOX_MODIFIED_ENTITIES.remove(entity);
+        }
+    }
+
     public static void trackScaledEntity(LivingEntity entity) {
-        if (entity == null || !entity.isAlive()) return;
+        if (entity == null || entity instanceof Player || entity.getType() == EntityType.ARMOR_STAND || !entity.isAlive()) return;
         if (isScaledOrMultipart(entity)) {
             TRACKED_SCALED_ENTITIES.add(entity);
         } else {
@@ -56,12 +88,20 @@ public class MobModifierApplier {
         }
     }
 
+    public static boolean isTrueMultipart(LivingEntity entity) {
+        if (entity == null) return false;
+        if (CerbonsApiBridge.isCerbonsMultipart(entity)
+                || SpineSegmentManager.hasSpineSegments(entity)
+                || entity.isMultipartEntity()) {
+            return true;
+        }
+        List<Field> fields = getSubPartFields(entity.getClass());
+        return !fields.isEmpty() && !getAllSubParts(entity).isEmpty();
+    }
+
     public static boolean isScaledOrMultipart(LivingEntity entity) {
         if (entity == null) return false;
-        return Math.abs(entity.getScale() - 1.0F) > 0.01F
-                || CerbonsApiBridge.isCerbonsMultipart(entity)
-                || SpineSegmentManager.hasSpineSegments(entity)
-                || entity.isMultipartEntity();
+        return Math.abs(entity.getScale() - 1.0F) > 0.01F || isTrueMultipart(entity);
     }
 
     public static List<LivingEntity> getTrackedScaledEntities() {
@@ -161,14 +201,25 @@ public class MobModifierApplier {
     }
 
     private static boolean hasOwnAttackGoal(Mob mob) {
+        if (CerbonsApiBridge.isCerbonsMultipart(mob) || SpineSegmentManager.hasSpineSegments(mob)) {
+            return true;
+        }
         return mob.goalSelector.getAvailableGoals().stream()
                 .map(WrappedGoal::getGoal)
-                .anyMatch(g -> !(g instanceof SereneMeleeGoal)
-                        && !(g instanceof AttackAndBoardShipGoal)
-                        && (g instanceof MeleeAttackGoal || g.getClass().getSimpleName().contains("Attack")));
+                .anyMatch(g -> {
+                    if (g instanceof SereneMeleeGoal || g instanceof AttackAndBoardShipGoal) return false;
+                    if (g instanceof MeleeAttackGoal) return true;
+                    String n = g.getClass().getSimpleName().toLowerCase(Locale.ROOT);
+                    return n.contains("attack") || n.contains("bite") || n.contains("melee")
+                            || n.contains("lunge") || n.contains("strike") || n.contains("combat");
+                });
     }
 
     public static boolean applyMatchingRules(LivingEntity entity) {
+        if (entity == null || entity instanceof Player || entity.getType() == EntityType.ARMOR_STAND
+                || !MobModifierConfig.SPEC.isLoaded()) {
+            return false;
+        }
         ResourceLocation entityId = BuiltInRegistries.ENTITY_TYPE.getKey(entity.getType());
         String fullId = entityId.toString();
         String namespace = entityId.getNamespace();
@@ -204,11 +255,11 @@ public class MobModifierApplier {
                 if (!match) continue;
 
                 try {
-                    double scaleMult = Double.parseDouble(tokens[1].trim());
-                    double healthMult = Double.parseDouble(tokens[2].trim());
-                    double damageMult = Double.parseDouble(tokens[3].trim());
-                    double speedMult = Double.parseDouble(tokens[4].trim());
-                    double followRange = Double.parseDouble(tokens[5].trim());
+                    double scaleMult = Double.parseDouble(tokens[1].trim().replace(',', '.'));
+                    double healthMult = Double.parseDouble(tokens[2].trim().replace(',', '.'));
+                    double damageMult = Double.parseDouble(tokens[3].trim().replace(',', '.'));
+                    double speedMult = Double.parseDouble(tokens[4].trim().replace(',', '.'));
+                    double followRange = Double.parseDouble(tokens[5].trim().replace(',', '.'));
                     boolean hostileToPlayers = Boolean.parseBoolean(tokens[6].trim());
                     boolean targetBoats = Boolean.parseBoolean(tokens[7].trim());
                     if (!Double.isFinite(scaleMult) || !Double.isFinite(healthMult) || !Double.isFinite(damageMult)
@@ -219,7 +270,7 @@ public class MobModifierApplier {
 
                     double knockbackVal = 0.0;
                     if (tokens.length >= 9) {
-                        double parsedKb = Double.parseDouble(tokens[8].trim());
+                        double parsedKb = Double.parseDouble(tokens[8].trim().replace(',', '.'));
                         knockbackVal = Double.isFinite(parsedKb) ? Mth.clamp(parsedKb, 0.0, 1.0) : 0.0;
                     } else if (scaleMult > 1.0) {
                         knockbackVal = Math.min(1.0, (scaleMult - 1.0) * 0.35);
@@ -244,27 +295,37 @@ public class MobModifierApplier {
         List<?> rules = MobModifierConfig.MODIFIER_RULES.get();
         if (rules == null || rules.isEmpty()) return null;
 
-        int colonIdx = fullId.indexOf(':');
-        String namespace = colonIdx > 0 ? fullId.substring(0, colonIdx) : "";
+        HostileRuleCache cache = hostileRuleCache;
+        if (cache == null || cache.rules().size() != rules.size() || !cache.rules().equals(rules)) {
+            List<String> copy = new ArrayList<>(rules.size());
+            for (Object o : rules) copy.add(String.valueOf(o));
+            cache = new HostileRuleCache(List.copyOf(copy), new ConcurrentHashMap<>());
+            hostileRuleCache = cache;
+        }
 
-        for (int pass = 0; pass < 2; pass++) {
-            boolean wildcardPass = pass == 1;
-            for (Object ruleObj : rules) {
-                String[] tokens = String.valueOf(ruleObj).split("\\|");
-                if (tokens.length < 8) continue;
-                String pattern = tokens[0].trim();
-                boolean isWildcard = pattern.endsWith(":*");
-                if (isWildcard != wildcardPass) continue;
+        final List<String> snapshot = cache.rules();
+        return cache.map().computeIfAbsent(fullId, id -> {
+            int colonIdx = id.indexOf(':');
+            String namespace = colonIdx > 0 ? id.substring(0, colonIdx) : "";
+            for (int pass = 0; pass < 2; pass++) {
+                boolean wildcardPass = pass == 1;
+                for (String ruleStr : snapshot) {
+                    String[] tokens = ruleStr.split("\\|");
+                    if (tokens.length < 8) continue;
+                    String pattern = tokens[0].trim();
+                    boolean isWildcard = pattern.endsWith(":*");
+                    if (isWildcard != wildcardPass) continue;
 
-                boolean match = isWildcard
-                        ? namespace.equalsIgnoreCase(pattern.substring(0, pattern.length() - 2))
-                        : fullId.equalsIgnoreCase(pattern);
-                if (match) {
-                    return Boolean.parseBoolean(tokens[6].trim());
+                    boolean match = isWildcard
+                            ? namespace.equalsIgnoreCase(pattern.substring(0, pattern.length() - 2))
+                            : id.equalsIgnoreCase(pattern);
+                    if (match) {
+                        return java.util.Optional.of(Boolean.parseBoolean(tokens[6].trim()));
+                    }
                 }
             }
-        }
-        return null;
+            return java.util.Optional.empty();
+        }).orElse(null);
     }
 
     /**
@@ -277,6 +338,10 @@ public class MobModifierApplier {
      * @return {@code true} if a rule was applied
      */
     public static boolean refreshEntity(LivingEntity entity) {
+        if (entity == null || entity instanceof Player || entity.getType() == EntityType.ARMOR_STAND
+                || !MobModifierConfig.SPEC.isLoaded()) {
+            return false;
+        }
         if (MobModifierConfig.GLOBAL_ENABLE.get() && applyMatchingRules(entity)) {
             return true;
         }
@@ -503,42 +568,25 @@ public class MobModifierApplier {
         }
 
         // 3. Reflected fields for multi-loader body segments
-        List<Field> fields = SUB_PART_FIELDS_CACHE.computeIfAbsent(parent.getClass(), clazz -> {
-            List<Field> discovered = new ArrayList<>();
-            Class<?> curr = clazz;
-            while (curr != null && curr != LivingEntity.class && curr != Mob.class && curr != PathfinderMob.class && curr != Object.class) {
-                for (Field field : curr.getDeclaredFields()) {
-                    Class<?> type = field.getType();
-                    if (Entity.class.isAssignableFrom(type)
-                            || Entity[].class.isAssignableFrom(type)
-                            || Collection.class.isAssignableFrom(type)
-                            || Iterable.class.isAssignableFrom(type)) {
-                        field.setAccessible(true);
-                        discovered.add(field);
-                    }
-                }
-                curr = curr.getSuperclass();
-            }
-            return discovered;
-        });
+        List<Field> fields = getSubPartFields(parent.getClass());
 
         for (Field field : fields) {
             try {
                 Object val = field.get(parent);
                 if (val == null) continue;
                 if (val instanceof Entity singleEntity) {
-                    if (singleEntity != parent && !subParts.contains(singleEntity)) {
+                    if (isValidSubPartEntity(parent, singleEntity) && !subParts.contains(singleEntity)) {
                         subParts.add(singleEntity);
                     }
                 } else if (val instanceof Entity[] array) {
                     for (Entity e : array) {
-                        if (e != null && e != parent && !subParts.contains(e)) {
+                        if (isValidSubPartEntity(parent, e) && !subParts.contains(e)) {
                             subParts.add(e);
                         }
                     }
                 } else if (val instanceof Iterable<?> iterable) {
                     for (Object item : iterable) {
-                        if (item instanceof Entity e && e != parent && !subParts.contains(e)) {
+                        if (item instanceof Entity e && isValidSubPartEntity(parent, e) && !subParts.contains(e)) {
                             subParts.add(e);
                         }
                     }
@@ -548,6 +596,58 @@ public class MobModifierApplier {
         }
 
         return subParts;
+    }
+
+    private static List<Field> getSubPartFields(Class<?> rootClass) {
+        return SUB_PART_FIELDS_CACHE.computeIfAbsent(rootClass, clazz -> {
+            List<Field> discovered = new ArrayList<>();
+            Class<?> curr = clazz;
+            while (curr != null && curr != LivingEntity.class && curr != Mob.class && curr != PathfinderMob.class && curr != Object.class) {
+                for (Field field : curr.getDeclaredFields()) {
+                    Class<?> type = field.getType();
+                    boolean candidate = Entity.class.isAssignableFrom(type) || Entity[].class.isAssignableFrom(type)
+                            || ((Collection.class.isAssignableFrom(type) || Iterable.class.isAssignableFrom(type))
+                                && holdsEntityElementType(field.getGenericType()));
+                    if (candidate) {
+                        try {
+                            field.setAccessible(true);
+                            discovered.add(field);
+                        } catch (Throwable ignored) {}
+                    }
+                }
+                curr = curr.getSuperclass();
+            }
+            return discovered;
+        });
+    }
+
+    private static boolean holdsEntityElementType(Type genericType) {
+        if (!(genericType instanceof ParameterizedType pt)) return false;
+        Type[] args = pt.getActualTypeArguments();
+        if (args.length != 1) return false;
+        Type arg = args[0];
+        if (arg instanceof Class<?> elem) return Entity.class.isAssignableFrom(elem);
+        if (arg instanceof WildcardType wt) {
+            for (Type upper : wt.getUpperBounds()) {
+                if (upper instanceof Class<?> c && Entity.class.isAssignableFrom(c)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static boolean isValidSubPartEntity(LivingEntity parent, Entity candidate) {
+        if (candidate == null || candidate == parent) return false;
+        if (candidate instanceof PartEntity<?> part) {
+            return part.getParent() == parent;
+        }
+        if (candidate instanceof Player
+                || candidate instanceof Mob
+                || candidate instanceof net.minecraft.world.entity.vehicle.Boat
+                || candidate instanceof net.minecraft.world.entity.projectile.Projectile
+                || candidate instanceof net.minecraft.world.entity.item.ItemEntity) {
+            return false;
+        }
+        return true;
     }
 
     /**
@@ -593,8 +693,9 @@ public class MobModifierApplier {
         }
 
         // If entity is managed by CerbonsAPI (e.g. Leviathan, Kraken), DO NOT touch or overwrite its bounding box!
+        AABB curBox = living.getBoundingBox();
         if (CerbonsApiBridge.isCerbonsMultipart(living)
-                || (living.getBoundingBox() != null && living.getBoundingBox().getClass().getSimpleName().contains("CompoundOrientedBox"))) {
+                || (curBox != null && curBox.getClass() != AABB.class && curBox.getClass().getSimpleName().contains("CompoundOrientedBox"))) {
             float scale = living.getScale();
             CerbonsApiBridge.scaleEntityBounds(living, scale);
             trackScaledEntity(living);
@@ -602,12 +703,12 @@ public class MobModifierApplier {
         }
 
         float scale = living.getScale();
-        List<Entity> subParts = getAllSubParts(living);
 
         if (Math.abs(scale - 1.0F) <= 0.001F) {
-            // Clean up any tracked multipart offsets when scale returns to vanilla 1.0
-            if (!subParts.isEmpty()) {
-                for (Entity part : subParts) {
+            // Fast path for unscaled single-box vanilla mobs: skip reflection when no parts are tracked.
+            if (!PART_TRACKING.isEmpty() && (living.isMultipartEntity() || !getSubPartFields(living.getClass()).isEmpty())) {
+                List<Entity> subParts1 = getAllSubParts(living);
+                for (Entity part : subParts1) {
                     if (part != null) {
                         PartTrackingData tr = PART_TRACKING.remove(part);
                         if (tr != null && tr.hasScaledPos) {
@@ -620,26 +721,25 @@ public class MobModifierApplier {
                     }
                 }
             }
-            EntityDimensions dims1 = living.getDimensions(living.getPose());
-            if (Math.abs(living.getBoundingBox().getXsize() - dims1.width()) > 0.05
-                    || Math.abs(living.getBoundingBox().getYsize() - dims1.height()) > 0.05) {
+            // Only refresh dimensions if we previously overrode this entity's hitbox (never fight peeking Shulkers or custom AABBs).
+            if (HITBOX_MODIFIED_ENTITIES.remove(living)) {
                 living.refreshDimensions();
             }
             trackScaledEntity(living);
             return;
         }
 
-        // Step A: Parent Bounding Box (handling fixed dimensions and elongated single-box sea creatures)
+        List<Entity> subParts = getAllSubParts(living);
+
+        // Step A: Parent Bounding Box.
+        // In MC 1.21.1, LivingEntity.getDimensions(pose) already applies .scale(getScale()) for non-fixed dimensions,
+        // whereas fixed dimensions ignore .scale() and must be multiplied by scale here.
         EntityDimensions currentDims = living.getDimensions(living.getPose());
 
-        float baseW = currentDims.fixed() ? currentDims.width() : (currentDims.width() / scale);
-        float baseH = currentDims.fixed() ? currentDims.height() : (currentDims.height() / scale);
-        float baseEye = currentDims.fixed() ? currentDims.eyeHeight() : (currentDims.eyeHeight() / scale);
-
-        float unpaddedW = baseW * scale;
+        float unpaddedW = currentDims.fixed() ? (currentDims.width() * scale) : currentDims.width();
         float expectedW = unpaddedW;
-        float expectedH = baseH * scale;
-        float expectedEye = baseEye * scale;
+        float expectedH = currentDims.fixed() ? (currentDims.height() * scale) : currentDims.height();
+        float expectedEye = currentDims.fixed() ? (currentDims.eyeHeight() * scale) : currentDims.eyeHeight();
 
         // Modest padding for humanoid mobs with outstretched arms (e.g. Drowned, Zombies)
         if (scale > 1.0f) {
@@ -654,11 +754,15 @@ public class MobModifierApplier {
         double currentAabbH = living.getBoundingBox().getYsize();
         float currentBbW = living.getBbWidth();
 
-        if (Math.abs(currentBbW - unpaddedW) > 0.02f || Math.abs(currentAabbW - expectedW) > 0.02f || Math.abs(currentAabbH - expectedH) > 0.02f) {
+        boolean needsDimRefresh = Math.abs(currentBbW - unpaddedW) > 0.02f
+                || Math.abs(living.getBbHeight() - expectedH) > 0.02f;
+        if (needsDimRefresh) {
             living.refreshDimensions();
-
+        }
+        if (needsDimRefresh || Math.abs(currentAabbW - expectedW) > 0.02f || Math.abs(currentAabbH - expectedH) > 0.02f) {
             EntityDimensions scaledDims = EntityDimensions.scalable(expectedW, expectedH).withEyeHeight(expectedEye);
             living.setBoundingBox(scaledDims.makeBoundingBox(living.position()));
+            HITBOX_MODIFIED_ENTITIES.add(living);
         }
 
         // Step B: Multi-Part Sub-Hitbox & Relative Dynamic Offset Scaling
@@ -669,11 +773,12 @@ public class MobModifierApplier {
 
                 PartTrackingData tracking = PART_TRACKING.get(part);
                 if (tracking == null) {
+                    // PartEntity extends Entity (not LivingEntity), so its getDimensions(pose) is NOT pre-scaled by parent scale.
                     EntityDimensions pDims = part.getDimensions(part.getPose());
                     EntityDimensions pDef = part.getType().getDimensions();
-                    float pBaseW = pDims.fixed() ? pDims.width() : (pDims.width() / scale);
-                    float pBaseH = pDims.fixed() ? pDims.height() : (pDims.height() / scale);
-                    float pBaseEye = pDims.fixed() ? pDims.eyeHeight() : (pDims.eyeHeight() / scale);
+                    float pBaseW = pDims.width();
+                    float pBaseH = pDims.height();
+                    float pBaseEye = pDims.eyeHeight();
 
                     if (pBaseW <= 0.01f) pBaseW = pDef.width();
                     if (pBaseH <= 0.01f) pBaseH = pDef.height();

@@ -2,7 +2,10 @@ package com.serenemobmodifier.command;
 
 import com.mojang.brigadier.CommandDispatcher;
 import com.mojang.brigadier.context.CommandContext;
+import com.serenemobmodifier.logic.BossSpawnCapSavedData;
 import com.serenemobmodifier.logic.MobModifierApplier;
+import net.minecraft.world.entity.EntityType;
+import net.minecraft.world.entity.player.Player;
 import com.serenemobmodifier.logic.ai.AttackAndBoardShipGoal;
 import com.serenemobmodifier.logic.cerbon.CerbonsApiBridge;
 import com.serenemobmodifier.logic.spine.SereneBodyPartEntity;
@@ -42,6 +45,7 @@ public class MobModifierCommand {
                         .then(Commands.literal("inspect").executes(MobModifierCommand::inspect))
                         .then(Commands.literal("hitbox").executes(MobModifierCommand::hitbox))
                         .then(Commands.literal("reload").executes(MobModifierCommand::reload))
+                        .then(Commands.literal("caps").executes(MobModifierCommand::caps))
         );
         dispatcher.register(
                 Commands.literal("serenemob")
@@ -49,6 +53,7 @@ public class MobModifierCommand {
                         .then(Commands.literal("inspect").executes(MobModifierCommand::inspect))
                         .then(Commands.literal("hitbox").executes(MobModifierCommand::hitbox))
                         .then(Commands.literal("reload").executes(MobModifierCommand::reload))
+                        .then(Commands.literal("caps").executes(MobModifierCommand::caps))
         );
     }
 
@@ -61,49 +66,49 @@ public class MobModifierCommand {
 
         TargetResult targetResult = findTargetEntity(player, 128.0);
         if (targetResult == null || targetResult.entity == null) {
-            player.sendSystemMessage(Component.literal("§c[SereneMobModifier] No entity in crosshair or view within 128 blocks."));
+            player.sendSystemMessage(Component.literal("\u00A7c[SereneMobModifier] No entity in crosshair or view within 128 blocks."));
             return 0;
         }
 
         LivingEntity target = targetResult.entity;
         if (targetResult.isFallback) {
-            player.sendSystemMessage(Component.literal("§7(Selected nearest entity in view: §f" + target.getType().getDescriptionId() + "§7)"));
+            player.sendSystemMessage(Component.literal("\u00A77(Selected nearest entity in view: \u00A7f" + target.getType().getDescriptionId() + "\u00A77)"));
         }
 
         // Trigger visual particle hitbox outliner for 10 seconds (200 ticks)
         HitboxParticleOutliner.startOutline(target, 200);
 
-        player.sendSystemMessage(Component.literal("§6=== [SereneMobModifier] Entity Inspection ==="));
-        player.sendSystemMessage(Component.literal("§eEntity: §f" + target.getType().getDescriptionId() + " §7(UUID: " + target.getUUID() + ")"));
-        player.sendSystemMessage(Component.literal("§bJava Class: §f" + target.getClass().getName()));
+        player.sendSystemMessage(Component.literal("\u00A76=== [SereneMobModifier] Entity Inspection ==="));
+        player.sendSystemMessage(Component.literal("\u00A7eEntity: \u00A7f" + target.getType().getDescriptionId() + " \u00A77(UUID: " + target.getUUID() + ")"));
+        player.sendSystemMessage(Component.literal("\u00A7bJava Class: \u00A7f" + target.getClass().getName()));
 
         double hp = target.getHealth();
         double maxHp = target.getMaxHealth();
-        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bHealth: §f%.1f / %.1f", hp, maxHp)));
+        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bHealth: \u00A7f%.1f / %.1f", hp, maxHp)));
 
         if (target.getAttribute(Attributes.ATTACK_DAMAGE) != null) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bAttack Damage: §f%.2f", target.getAttributeValue(Attributes.ATTACK_DAMAGE))));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bAttack Damage: \u00A7f%.2f", target.getAttributeValue(Attributes.ATTACK_DAMAGE))));
         }
         if (target.getAttribute(Attributes.MOVEMENT_SPEED) != null) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bMovement Speed: §f%.3f", target.getAttributeValue(Attributes.MOVEMENT_SPEED))));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bMovement Speed: \u00A7f%.3f", target.getAttributeValue(Attributes.MOVEMENT_SPEED))));
         }
         if (target.getAttribute(Attributes.SCALE) != null) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bScale: §f%.2f", target.getAttributeValue(Attributes.SCALE))));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bScale: \u00A7f%.2f", target.getAttributeValue(Attributes.SCALE))));
         }
 
         // Base EntityType dimensions
         EntityDimensions typeDims = target.getType().getDimensions();
-        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bBase Dimensions: §f%.2fw x %.2fh", typeDims.width(), typeDims.height())));
+        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bBase Dimensions: \u00A7f%.2fw x %.2fh", typeDims.width(), typeDims.height())));
 
         // Live EntityDimensions and Eye Height
         float bbWidth = target.getBbWidth();
         float bbHeight = target.getBbHeight();
         float eyeHeight = target.getEyeHeight();
-        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bEntityDimensions: §f%.2fw x %.2fh (Eye: %.2f)", bbWidth, bbHeight, eyeHeight)));
+        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bEntityDimensions: \u00A7f%.2fw x %.2fh (Eye: %.2f)", bbWidth, bbHeight, eyeHeight)));
 
         // Live physical AABB bounding box dimensions
         AABB aabb = target.getBoundingBox();
-        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bLive AABB Size: §f%.2fw x %.2fh x %.2fd", aabb.getXsize(), aabb.getYsize(), aabb.getZsize())));
+        player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bLive AABB Size: \u00A7f%.2fw x %.2fh x %.2fd", aabb.getXsize(), aabb.getYsize(), aabb.getZsize())));
 
         // Hitbox synchronization status
         float scale = target.getScale();
@@ -113,48 +118,48 @@ public class MobModifierCommand {
                 && Math.abs(aabb.getXsize() - expectedWidth) <= 0.05f
                 && Math.abs(aabb.getYsize() - expectedHeight) <= 0.05f;
 
-        String syncStatus = inSync ? "§aSynchronized (Hitbox matches Scale 1:1)" : "§cAdjusted/Custom (Elongated or Custom Dims)";
-        player.sendSystemMessage(Component.literal("§bSync Status: " + syncStatus));
+        String syncStatus = inSync ? "\u00A7aSynchronized (Hitbox matches Scale 1:1)" : "\u00A7cAdjusted/Custom (Elongated or Custom Dims)";
+        player.sendSystemMessage(Component.literal("\u00A7bSync Status: " + syncStatus));
 
         // Discovered Reflection Fields
         List<String> fieldInfo = MobModifierApplier.getDiscoveredSubPartFieldInfo(target);
         if (!fieldInfo.isEmpty()) {
-            player.sendSystemMessage(Component.literal("§bDiscovered Segment Fields: §f" + fieldInfo.size()));
+            player.sendSystemMessage(Component.literal("\u00A7bDiscovered Segment Fields: \u00A7f" + fieldInfo.size()));
             for (String fi : fieldInfo) {
-                player.sendSystemMessage(Component.literal("  §7- " + fi));
+                player.sendSystemMessage(Component.literal("  \u00A77- " + fi));
             }
         } else {
-            player.sendSystemMessage(Component.literal("§bDiscovered Segment Fields: §7None (No sub-entity fields)"));
+            player.sendSystemMessage(Component.literal("\u00A7bDiscovered Segment Fields: \u00A77None (No sub-entity fields)"));
         }
 
         // All Declared Instance Fields on Class and Superclass
         List<String> declaredFields = listAllDeclaredFields(target);
         if (!declaredFields.isEmpty()) {
-            player.sendSystemMessage(Component.literal("§bDeclared Instance Fields (" + declaredFields.size() + "):"));
+            player.sendSystemMessage(Component.literal("\u00A7bDeclared Instance Fields (" + declaredFields.size() + "):"));
             for (String f : declaredFields) {
-                player.sendSystemMessage(Component.literal("  §7- §f" + f));
+                player.sendSystemMessage(Component.literal("  \u00A77- \u00A7f" + f));
             }
         }
 
         // Cerbons API / Myths of the Sea Multipart Inspection
         if (CerbonsApiBridge.isCerbonsMultipart(target)) {
             List<String> cerbonDetails = CerbonsApiBridge.getCerbonsPartDetails(target);
-            player.sendSystemMessage(Component.literal("§bCerbonsAPI EntityBounds Parts (" + cerbonDetails.size() + " scaled):"));
+            player.sendSystemMessage(Component.literal("\u00A7bCerbonsAPI EntityBounds Parts (" + cerbonDetails.size() + " scaled):"));
             for (String detail : cerbonDetails) {
-                player.sendSystemMessage(Component.literal("  §7- §f" + detail));
+                player.sendSystemMessage(Component.literal("  \u00A77- \u00A7f" + detail));
             }
         }
 
         // Serene IK Spine Segments
         List<SereneBodyPartEntity> spineSegs = SpineSegmentManager.getSegments(target);
         if (!spineSegs.isEmpty()) {
-            player.sendSystemMessage(Component.literal("§bSerene IK Spine Segments (" + spineSegs.size() + "):"));
+            player.sendSystemMessage(Component.literal("\u00A7bSerene IK Spine Segments (" + spineSegs.size() + "):"));
             for (int i = 0; i < spineSegs.size(); i++) {
                 SereneBodyPartEntity seg = spineSegs.get(i);
                 AABB segBox = seg.getBoundingBox();
                 player.sendSystemMessage(Component.literal(String.format(Locale.ROOT,
-                        "  §7[Spine #%d - %s%s§7]: §f%.2fw x %.2fh x %.2fd §7(Pos: %.1f, %.1f, %.1f)",
-                        i, seg.isHead ? "§aHead: " : "§e", seg.segmentName,
+                        "  \u00A77[Spine #%d - %s%s\u00A77]: \u00A7f%.2fw x %.2fh x %.2fd \u00A77(Pos: %.1f, %.1f, %.1f)",
+                        i, seg.isHead ? "\u00A7aHead: " : "\u00A7e", seg.segmentName,
                         segBox.getXsize(), segBox.getYsize(), segBox.getZsize(),
                         seg.getX(), seg.getY(), seg.getZ()
                 )));
@@ -164,26 +169,26 @@ public class MobModifierCommand {
         // Sub-Parts enumeration
         List<Entity> subParts = MobModifierApplier.getAllSubParts(target);
         if (!subParts.isEmpty()) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bSub-Parts: §f%d parts (Scaled)", subParts.size())));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bSub-Parts: \u00A7f%d parts (Scaled)", subParts.size())));
             for (int i = 0; i < subParts.size(); i++) {
                 Entity part = subParts.get(i);
                 AABB partBox = part.getBoundingBox();
                 player.sendSystemMessage(Component.literal(String.format(Locale.ROOT,
-                        "  §7[Part #%d] %s: §f%.2fw x %.2fh x %.2fd §7(Pos: %.1f, %.1f, %.1f)",
+                        "  \u00A77[Part #%d] %s: \u00A7f%.2fw x %.2fh x %.2fd \u00A77(Pos: %.1f, %.1f, %.1f)",
                         i, part.getClass().getSimpleName(),
                         partBox.getXsize(), partBox.getYsize(), partBox.getZsize(),
                         part.getX(), part.getY(), part.getZ()
                 )));
             }
         } else {
-            player.sendSystemMessage(Component.literal("§bSub-Parts: §70 (Single Hitbox Entity)"));
+            player.sendSystemMessage(Component.literal("\u00A7bSub-Parts: \u00A770 (Single Hitbox Entity)"));
         }
 
         if (target.getAttribute(Attributes.FOLLOW_RANGE) != null) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bFollow Range: §f%.1f", target.getAttributeValue(Attributes.FOLLOW_RANGE))));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bFollow Range: \u00A7f%.1f", target.getAttributeValue(Attributes.FOLLOW_RANGE))));
         }
         if (target.getAttribute(Attributes.KNOCKBACK_RESISTANCE) != null) {
-            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "§bKnockback Resistance: §f%.2f", target.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE))));
+            player.sendSystemMessage(Component.literal(String.format(Locale.ROOT, "\u00A7bKnockback Resistance: \u00A7f%.2f", target.getAttributeValue(Attributes.KNOCKBACK_RESISTANCE))));
         }
 
         if (target instanceof Mob mob) {
@@ -191,10 +196,10 @@ public class MobModifierCommand {
                     .anyMatch(g -> g.getGoal() instanceof MobModifierApplier.SereneAttackPlayerGoal);
             boolean hasBoatGoal = mob.goalSelector.getAvailableGoals().stream()
                     .anyMatch(g -> g.getGoal() instanceof AttackAndBoardShipGoal);
-            player.sendSystemMessage(Component.literal(String.format("§bAI Goals: §fHostileToPlayers=%b, TargetBoats=%b", hasPlayerGoal, hasBoatGoal)));
+            player.sendSystemMessage(Component.literal(String.format("\u00A7bAI Goals: \u00A7fHostileToPlayers=%b, TargetBoats=%b", hasPlayerGoal, hasBoatGoal)));
         }
 
-        player.sendSystemMessage(Component.literal("§a[Hitbox Outliner] Displaying particle wireframe for 10s (white = parent, flame = parts)."));
+        player.sendSystemMessage(Component.literal("\u00A7a[Hitbox Outliner] Displaying particle wireframe for 10s (white = parent, flame = parts)."));
         return 1;
     }
 
@@ -207,30 +212,43 @@ public class MobModifierCommand {
 
         TargetResult targetResult = findTargetEntity(player, 128.0);
         if (targetResult == null || targetResult.entity == null) {
-            player.sendSystemMessage(Component.literal("§c[SereneMobModifier] No entity in crosshair or view within 128 blocks."));
+            player.sendSystemMessage(Component.literal("\u00A7c[SereneMobModifier] No entity in crosshair or view within 128 blocks."));
             return 0;
         }
 
         LivingEntity target = targetResult.entity;
         if (targetResult.isFallback) {
-            player.sendSystemMessage(Component.literal("§7(Selected nearest entity in view: §f" + target.getType().getDescriptionId() + "§7)"));
+            player.sendSystemMessage(Component.literal("\u00A77(Selected nearest entity in view: \u00A7f" + target.getType().getDescriptionId() + "\u00A77)"));
         }
 
         HitboxParticleOutliner.startOutline(target, 200);
         player.sendSystemMessage(Component.literal(String.format(
-                "§a[SereneMobModifier] Showing particle hitbox outline for §e%s§a for 10 seconds (white = parent, flame = parts).",
+                "\u00A7a[SereneMobModifier] Showing particle hitbox outline for \u00A7e%s\u00A7a for 10 seconds (white = parent, flame = parts).",
                 target.getType().getDescriptionId()
         )));
         return 1;
     }
 
+    private static int caps(CommandContext<CommandSourceStack> context) {
+        CommandSourceStack source = context.getSource();
+        ServerLevel level = source.getLevel();
+        source.sendSuccess(() -> Component.literal("\u00A76=== [SereneMobModifier] Regional Spawn Caps (" + level.dimension().location() + ") ==="), false);
+        for (String line : BossSpawnCapSavedData.describeCaps(level)) {
+            source.sendSuccess(() -> Component.literal("\u00A7e- \u00A7f" + line), false);
+        }
+        return 1;
+    }
+
     private static int reload(CommandContext<CommandSourceStack> context) {
         CommandSourceStack source = context.getSource();
+        MobModifierApplier.invalidateRuleCache();
+        BossSpawnCapSavedData.invalidateRuleCache();
         int count = 0;
         if (source.getServer() != null) {
             for (ServerLevel level : source.getServer().getAllLevels()) {
                 for (Entity entity : level.getAllEntities()) {
-                    if (entity instanceof LivingEntity living && living.isAlive()) {
+                    if (entity instanceof LivingEntity living && living.isAlive()
+                            && !(living instanceof Player) && living.getType() != EntityType.ARMOR_STAND) {
                         if (MobModifierApplier.refreshEntity(living)) {
                             count++;
                         }
@@ -240,7 +258,7 @@ public class MobModifierCommand {
             NetworkRegistration.syncRulesToAll();
         }
         int finalCount = count;
-        source.sendSuccess(() -> Component.literal("§a[SereneMobModifier] Reloaded rules and refreshed " + finalCount + " active entities."), true);
+        source.sendSuccess(() -> Component.literal("\u00A7a[SereneMobModifier] Reloaded rules and refreshed " + finalCount + " active entities."), true);
         return count;
     }
 

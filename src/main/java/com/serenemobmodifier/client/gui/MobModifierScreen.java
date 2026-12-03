@@ -117,6 +117,7 @@ public class MobModifierScreen extends Screen {
     private final Map<String, MobRule> loadedRules = new LinkedHashMap<>();
     /** Rules are read once per screen instance; init() also runs on every window resize. */
     private boolean rulesLoaded = false;
+    private List<String> lastSyncedRulesRef = null;
     // Track which entity IDs have been modified in this session
     private final Set<String> dirtyIds = new HashSet<>();
 
@@ -194,7 +195,9 @@ public class MobModifierScreen extends Screen {
         }
 
         private static double parseDoubleSafe(String token) {
-            return Double.parseDouble(token.trim().replace(',', '.'));
+            double v = Double.parseDouble(token.trim().replace(',', '.'));
+            if (!Double.isFinite(v)) throw new NumberFormatException("Non-finite value: " + token);
+            return v;
         }
 
         public String serialize() {
@@ -252,7 +255,10 @@ public class MobModifierScreen extends Screen {
                     @SuppressWarnings("unchecked")
                     AttributeSupplier supplier = DefaultAttributes.getSupplier((EntityType<? extends LivingEntity>) type);
                     if (supplier.hasAttribute(Attributes.FOLLOW_RANGE)) {
-                        return supplier.getBaseValue(Attributes.FOLLOW_RANGE);
+                        double base = supplier.getBaseValue(Attributes.FOLLOW_RANGE);
+                        if (Double.isFinite(base) && base >= 1.0) {
+                            return Mth.clamp(base, 1.0, 2048.0);
+                        }
                     }
                 } catch (RuntimeException ignored) {
                     // fall through to the default
@@ -296,19 +302,7 @@ public class MobModifierScreen extends Screen {
         // resize also threw away rules that had just been applied (the local config never sees them).
         if (!rulesLoaded) {
             rulesLoaded = true;
-            loadedRules.clear();
-            List<?> configRules = ClientRuleCache.get();
-            if (configRules == null) {
-                configRules = MobModifierConfig.MODIFIER_RULES.get();
-            }
-            if (configRules != null) {
-                for (Object obj : configRules) {
-                    MobRule r = MobRule.parse(String.valueOf(obj));
-                    if (r != null) {
-                        loadedRules.put(r.entityId, r);
-                    }
-                }
-            }
+            reloadRulesFromSource();
         }
 
         // Search bar
@@ -333,6 +327,24 @@ public class MobModifierScreen extends Screen {
 
         selectedIndex = keepSelected != null ? filteredEntityIds.indexOf(keepSelected) : -1;
         if (selectedIndex < 0) {
+            currentEdit = null;
+        }
+    }
+
+    private void reloadRulesFromSource() {
+        loadedRules.clear();
+        List<String> synced = ClientRuleCache.get();
+        lastSyncedRulesRef = synced;
+        List<?> configRules = synced != null ? synced : (MobModifierConfig.SPEC.isLoaded() ? MobModifierConfig.MODIFIER_RULES.get() : null);
+        if (configRules != null) {
+            for (Object obj : configRules) {
+                MobRule r = MobRule.parse(String.valueOf(obj));
+                if (r != null) {
+                    loadedRules.put(r.entityId.toLowerCase(Locale.ROOT), r);
+                }
+            }
+        }
+        if (currentEdit != null && !dirtyIds.contains(currentEdit.entityId)) {
             currentEdit = null;
         }
     }
@@ -370,8 +382,9 @@ public class MobModifierScreen extends Screen {
         if (pendingEdits.containsKey(entityId)) {
             return pendingEdits.get(entityId);
         }
-        if (loadedRules.containsKey(entityId)) {
-            return loadedRules.get(entityId);
+        String lowerId = entityId.toLowerCase(Locale.ROOT);
+        if (loadedRules.containsKey(lowerId)) {
+            return loadedRules.get(lowerId);
         }
 
         // Check wildcard patterns (e.g. "mythsofthesea:*")
@@ -395,6 +408,10 @@ public class MobModifierScreen extends Screen {
 
     @Override
     public void render(GuiGraphics gfx, int mouseX, int mouseY, float partialTick) {
+        List<String> latestSynced = ClientRuleCache.get();
+        if (latestSynced != null && latestSynced != lastSyncedRulesRef) {
+            reloadRulesFromSource();
+        }
         hoveredTooltipTitle = null;
         hoveredTooltipId = null;
 
@@ -418,9 +435,9 @@ public class MobModifierScreen extends Screen {
             ResourceLocation rl = ResourceLocation.tryParse(hoveredTooltipId);
             String ns = rl != null ? rl.getNamespace() : "";
             gfx.renderComponentTooltip(this.font, List.of(
-                    Component.literal("§f§l" + hoveredTooltipTitle),
-                    Component.literal("§7ID: §8" + hoveredTooltipId),
-                    Component.literal("§7Mod: §b" + ns)
+                    Component.literal("\u00A7f\u00A7l" + hoveredTooltipTitle),
+                    Component.literal("\u00A77ID: \u00A78" + hoveredTooltipId),
+                    Component.literal("\u00A77Mod: \u00A7b" + ns)
             ), mouseX, mouseY);
         }
     }
@@ -432,8 +449,8 @@ public class MobModifierScreen extends Screen {
         gfx.fill(0, HEADER_H - 1, this.width, HEADER_H, COL_ACCENT_DIM);
 
         // Title
-        gfx.drawString(this.font, "§l⚙ Serene Mob Modifier", PADDING + 4, 6, COL_ACCENT, false);
-        gfx.drawString(this.font, "§7Configure entity attributes and behaviour", PADDING + 4, 18, COL_TEXT_DIM, false);
+        gfx.drawString(this.font, "\u00A7l\u2699 Serene Mob Modifier", PADDING + 4, 6, COL_ACCENT, false);
+        gfx.drawString(this.font, "\u00A77Configure entity attributes and behaviour", PADDING + 4, 18, COL_TEXT_DIM, false);
 
         // Tabs
         int tabX = PADDING + 4;
@@ -534,7 +551,7 @@ public class MobModifierScreen extends Screen {
             int maxTextW = badgeX - textX - 4;
             String text = displayName;
             if (this.font.width(text) > maxTextW) {
-                text = this.font.plainSubstrByWidth(text, Math.max(0, maxTextW - this.font.width("…"))) + "…";
+                text = this.font.plainSubstrByWidth(text, Math.max(0, maxTextW - this.font.width("\u2026"))) + "\u2026";
             }
             int nameColor = isSelected ? 0xFFFFFFFF : (hasRule ? COL_ACCENT : COL_TEXT);
             gfx.drawString(this.font, text, textX, itemY + (LIST_ITEM_H - 8) / 2, nameColor, false);
@@ -548,7 +565,7 @@ public class MobModifierScreen extends Screen {
 
         // Item count label: cleanly positioned OUTSIDE and BELOW the scroll list border!
         int countY = panelY + panelH + 4;
-        gfx.drawString(this.font, "§7" + totalItems + (totalItems == 1 ? " mob" : " mobs"), panelX + 4, countY, COL_TEXT_DIM, false);
+        gfx.drawString(this.font, "\u00A77" + totalItems + (totalItems == 1 ? " mob" : " mobs"), panelX + 4, countY, COL_TEXT_DIM, false);
     }
 
     private void renderRightPanel(GuiGraphics gfx, int mouseX, int mouseY) {
@@ -569,8 +586,8 @@ public class MobModifierScreen extends Screen {
             String hint2 = "to configure its attributes.";
             int cx = panelX + panelW / 2;
             int cy = panelY + panelH / 2;
-            gfx.drawCenteredString(this.font, "§7" + hint1, cx, cy - 10, COL_TEXT_DIM);
-            gfx.drawCenteredString(this.font, "§7" + hint2, cx, cy + 4, COL_TEXT_DIM);
+            gfx.drawCenteredString(this.font, "\u00A77" + hint1, cx, cy - 10, COL_TEXT_DIM);
+            gfx.drawCenteredString(this.font, "\u00A77" + hint2, cx, cy + 4, COL_TEXT_DIM);
             return;
         }
 
@@ -602,9 +619,9 @@ public class MobModifierScreen extends Screen {
         // ── Entity Title ──
         EntityType<?> selType = lookupType(entityId);
         String selName = selType != null ? selType.getDescription().getString() : entityId;
-        gfx.drawString(this.font, "§l§f" + selName, cx, cy, COL_TEXT, false);
+        gfx.drawString(this.font, "\u00A7l\u00A7f" + selName, cx, cy, COL_TEXT, false);
         cy += 11;
-        gfx.drawString(this.font, "§7" + entityId, cx, cy, COL_TEXT_DIM, false);
+        gfx.drawString(this.font, "\u00A77" + entityId, cx, cy, COL_TEXT_DIM, false);
         cy += 4;
 
         // Separator
@@ -686,7 +703,7 @@ public class MobModifierScreen extends Screen {
         if (step >= 1.0) {
             valStr = String.format(Locale.ROOT, "%.0f", value);
         } else {
-            valStr = MobRule.fmtD(value) + "×";
+            valStr = MobRule.fmtD(value) + "\u00D7";
         }
         gfx.drawString(this.font, valStr, sliderX + sliderW + 6, y + 2, COL_ACCENT, false);
 
@@ -723,7 +740,7 @@ public class MobModifierScreen extends Screen {
         gfx.fill(handleXPos, toggleY + 2, handleXPos + handleSize, toggleY + 2 + handleSize, 0xFFEEEEEE);
 
         // Status text
-        String statusText = value ? "§aON" : "§cOFF";
+        String statusText = value ? "\u00A7aON" : "\u00A7cOFF";
         gfx.drawString(this.font, statusText, toggleX - this.font.width(value ? "ON" : "OFF") - 6, y + 3, COL_TEXT, false);
 
         // Store toggle bounds
@@ -749,7 +766,7 @@ public class MobModifierScreen extends Screen {
 
         // Unsaved changes indicator
         if (!dirtyIds.isEmpty()) {
-            gfx.drawString(this.font, "§e⚠ " + dirtyIds.size() + " unsaved change(s)",
+            gfx.drawString(this.font, "\u00A7e\u26A0 " + dirtyIds.size() + " unsaved change(s)",
                     PADDING + 4, footerY + (FOOTER_H - 8) / 2, 0xFFFFAA33, false);
         }
 
@@ -780,6 +797,10 @@ public class MobModifierScreen extends Screen {
     @Override
     public boolean mouseClicked(double mx, double my, int button) {
         if (super.mouseClicked(mx, my, button)) return true;
+        if (searchBox != null && searchBox.isFocused()) {
+            searchBox.setFocused(false);
+        }
+        if (button != 0) return false;
 
         int mouseX = (int) mx;
         int mouseY = (int) my;
@@ -989,6 +1010,7 @@ public class MobModifierScreen extends Screen {
      */
     private void applyChanges() {
         saveCurrentEditToPending();
+        if (dirtyIds.isEmpty()) return;
 
         // On a server without the mod there is no channel; PacketDistributor.sendToServer would throw
         // UnsupportedOperationException from inside this click handler and crash the client.
@@ -996,7 +1018,7 @@ public class MobModifierScreen extends Screen {
                 || !this.minecraft.getConnection().hasChannel(UpdateMobRulePayload.TYPE)) {
             if (this.minecraft != null && this.minecraft.player != null) {
                 this.minecraft.player.displayClientMessage(Component.literal(
-                        "§c[SereneMobModifier] This server does not have Serene Mob Modifier; changes were not sent."), false);
+                        "\u00A7c[SereneMobModifier] This server does not have Serene Mob Modifier; changes were not sent."), false);
             }
             return;
         }
@@ -1006,14 +1028,19 @@ public class MobModifierScreen extends Screen {
             if (rule == null) continue;
 
             String serialized = rule.serialize();
-            // Send to server
+            // Send to server; only update local cache immediately in singleplayer (remote servers reply via SyncMobRulesPayload).
             PacketDistributor.sendToServer(new UpdateMobRulePayload(serialized));
-            // Update local loaded rules cache
-            loadedRules.put(entityId, rule.copy());
+            if (this.minecraft.getSingleplayerServer() != null) {
+                loadedRules.put(entityId.toLowerCase(Locale.ROOT), rule.copy());
+            }
         }
 
         dirtyIds.clear();
         pendingEdits.clear();
+        if (this.minecraft.getSingleplayerServer() == null) {
+            // Re-sync inspector with authoritative rules until server confirms via SyncMobRulesPayload.
+            currentEdit = null;
+        }
     }
 
     // ── Utility ─────────────────────────────────────────────────────────────

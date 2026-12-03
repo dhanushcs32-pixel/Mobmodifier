@@ -21,7 +21,7 @@ public record UpdateMobRulePayload(String ruleString) implements CustomPacketPay
 
     public static final StreamCodec<ByteBuf, UpdateMobRulePayload> STREAM_CODEC =
             StreamCodec.composite(
-                    ByteBufCodecs.STRING_UTF8, UpdateMobRulePayload::ruleString,
+                    ByteBufCodecs.stringUtf8(512), UpdateMobRulePayload::ruleString,
                     UpdateMobRulePayload::new
             );
 

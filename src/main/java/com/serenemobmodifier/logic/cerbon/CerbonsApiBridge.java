@@ -77,6 +77,15 @@ public class CerbonsApiBridge {
     private static final Map<LivingEntity, CachedSegments> SEGMENT_CACHE = Collections.synchronizedMap(new WeakHashMap<>());
     private static final Map<Class<?>, Boolean> CLASS_AWARE_CACHE = new ConcurrentHashMap<>();
 
+    public static void clearCaches() {
+        BASE_PART_BOXES.clear();
+        BASE_PART_OFFSETS.clear();
+        BASE_PART_PIVOTS.clear();
+        LAST_SCALED_PIVOTS.clear();
+        LAST_SCALED_ENTITY.clear();
+        SEGMENT_CACHE.clear();
+    }
+
     private static synchronized void init() {
         if (initialized)
             return;
@@ -193,6 +202,8 @@ public class CerbonsApiBridge {
 
         // Disable frustum culling so giant scaled multipart models never pop out when their root is off-screen.
         entity.noCulling = true;
+        // Always invalidate any pre-move segment snapshot captured earlier in this tick.
+        SEGMENT_CACHE.remove(entity);
 
         Float prevScale = LAST_SCALED_ENTITY.get(entity);
         if (Math.abs(scale - 1.0F) <= 0.001F && (prevScale == null || Math.abs(prevScale - 1.0F) <= 0.001F)) {

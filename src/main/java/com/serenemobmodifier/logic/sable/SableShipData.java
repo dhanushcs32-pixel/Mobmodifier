@@ -226,8 +226,9 @@ public class SableShipData {
         }
 
         // 2. Scan Hull Perimeter near the waterline for Priority B ramming and low gunwales
-        int wlY = Math.max(minY, Math.min(maxY, localWaterlineY));
-        for (int y = wlY; y <= Math.min(maxY, wlY + 1); y++) {
+        int wlStartY = Math.max(minY, Math.min(maxY, localWaterlineY - 1));
+        int wlEndY = Math.min(maxY, localWaterlineY + 1);
+        for (int y = wlStartY; y <= wlEndY; y++) {
             // Scan Z lines across X width (Port and Starboard hull flanks)
             for (int z = minZ; z <= maxZ; z++) {
                 // Port flank (scan from minX inward)
